@@ -38,7 +38,7 @@ import { ensureLocalSessionId } from "./ai/local-session";
 import { migrateLegacyChatJson } from "./ai/migrate/legacy-chat";
 import { migrateLegacyChatDb } from "./ai/migrate/legacy-db";
 import * as frontendTools from "./frontend-tools";
-import { readModelConfigFile, writeModelConfigFile, onModelConfigChanged, startModelConfigWatch, listModelProfiles, addModelProfile, updateModelProfile, deleteModelProfile, activateModelProfile, migrateModelsOutOfConfig } from "./model-config";
+import { readModelConfigFile, writeModelConfigFile, onModelConfigChanged, startModelConfigWatch, listModelProfiles, addModelProfile, updateModelProfile, deleteModelProfile, activateModelProfile, migrateModelsOutOfConfig, getThinking, setThinking } from "./model-config";
 import { initAppLogger, getLogPath, isDebugMode } from "./app-logger";
 // 数据根（~/.kirari）：解析、布局、一次性迁移。与核心版 src/kirariHome.js 同一份规范。
 import { resolveHome, homePaths, homePath, setHomeRoot, migrateLegacyHome } from "./kirari-home";
@@ -1880,6 +1880,19 @@ function handleModelConfigChanged(cfg: ReturnType<typeof readModelConfigFile>) {
     if (win && !win.isDestroyed()) win.webContents.send("config:changed", cfg);
   }
 }
+
+// ---- 思考模式（config.json 的 thinking.mode）：设置页单独读写 ----
+// 不塞进 config:set 的字符串补丁通道：thinking 是嵌套对象（{ mode }），
+// 那条通道只处理顶层字符串字段，混进去会把对象写成 "[object Object]"。
+// 语义与核心版 consoleRoutes 的 GET/PUT /api/settings 的 thinking 字段一致：
+// 只改它一个字段时立刻返回，不影响模型/密钥/搜索配置。
+ipcMain.handle("config:get-thinking", () => getThinking());
+ipcMain.handle("config:set-thinking", (_event, mode: unknown) => {
+  const saved = setThinking(typeof mode === "string" ? mode : "off");
+  // 与 config:set 同样的显式通知：本进程内的保存要立刻让设置窗口与引擎看到。
+  handleModelConfigChanged(readModelConfigFile());
+  return saved;
+});
 
 // ---- 多模型：用户自建多套「地址 + 型号 + 钥匙」，任选一套当前使用 ----
 // 语义与核心版控制台一致：顶层 endpoint/model/key 才是「当前生效」，

@@ -12,6 +12,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
 
+type ThinkingMode = "off" | "auto" | "on";
+
 type ModelConfigFile = {
     endpoint?: string;
     model?: string;
@@ -36,11 +38,17 @@ function makeModels(items: ModelItem[], activeId: number | null) {
     return { items, activeId };
 }
 
-function makeTokenApi(config: ModelConfigFile, models = makeModels([], null)) {
+function makeTokenApi(
+    config: ModelConfigFile,
+    models = makeModels([], null),
+    thinking: ThinkingMode = "off",
+) {
     return {
         getModelConfig: vi.fn(async () => config),
         setModelConfig: vi.fn(async (patch: Partial<ModelConfigFile>) => ({ ...config, ...patch })),
         onModelConfigChanged: vi.fn(),
+        getThinking: vi.fn(async () => thinking),
+        setThinking: vi.fn(async (mode: ThinkingMode) => mode),
         listModels: vi.fn(async () => models),
         addModel: vi.fn(async () => 1),
         updateModel: vi.fn(async () => ({ ok: true })),
@@ -49,8 +57,12 @@ function makeTokenApi(config: ModelConfigFile, models = makeModels([], null)) {
     };
 }
 
-async function mountPage(config: ModelConfigFile = {}, models = makeModels([], null)) {
-    const api = makeTokenApi(config, models);
+async function mountPage(
+    config: ModelConfigFile = {},
+    models = makeModels([], null),
+    thinking: ThinkingMode = "off",
+) {
+    const api = makeTokenApi(config, models, thinking);
     vi.stubGlobal("tokenApi", api);
     vi.resetModules();
     const mod = await import("./ModelConfigSettings.vue");
@@ -64,7 +76,20 @@ function radioValue(wrapper: ReturnType<typeof mount>): string | null {
     const checked = wrapper
         .findAll("input")
         .filter((r) => (r.element as HTMLInputElement).type === "radio")
-        .find((r) => (r.element as HTMLInputElement).checked);
+        .find((r) => (r.element as HTMLInputElement).checked && (r.element as HTMLInputElement).name !== "thinking-mode");
+    return checked ? ((checked.element as HTMLInputElement).value as string) : null;
+}
+
+/** 思考模式那组单选当前选中了哪个值（它们有独立的 name，不能和搜索来源混着数）。 */
+function thinkingRadio(wrapper: ReturnType<typeof mount>): string | null {
+    const checked = wrapper
+        .findAll("input")
+        .find(
+            (r) =>
+                (r.element as HTMLInputElement).type === "radio" &&
+                (r.element as HTMLInputElement).name === "thinking-mode" &&
+                (r.element as HTMLInputElement).checked,
+        );
     return checked ? ((checked.element as HTMLInputElement).value as string) : null;
 }
 
@@ -235,5 +260,59 @@ describe("模型配置页", () => {
     it("没配过搜索来源时默认 uapis（单选框不能一个都不选中）", async () => {
         const { wrapper } = await mountPage({});
         expect(radioValue(wrapper)).toBe("uapis");
+    });
+
+    // ── 思考模式（2026-11-26：界面上原来根本没有这个开关）──────────────
+    it("思考模式卡片渲染三档，并按当前档位选中（默认 off）", async () => {
+        const { wrapper } = await mountPage({});
+        const card = wrapper.findAll(".sk-card").find((c) => c.text().includes("思考模式"));
+        expect(card).toBeDefined();
+        expect(card!.text()).toContain("关闭");
+        expect(card!.text()).toContain("自动");
+        expect(card!.text()).toContain("始终深思");
+        expect(thinkingRadio(wrapper)).toBe("off");
+    });
+
+    it("主进程说当前是 on 时，卡片选中「始终深思」", async () => {
+        const { wrapper, api } = await mountPage({}, makeModels([], null), "on");
+        expect(api.getThinking).toHaveBeenCalledTimes(1);
+        expect(thinkingRadio(wrapper)).toBe("on");
+    });
+
+    it("点某一档只调 setThinking，不碰模型/搜索配置", async () => {
+        const { wrapper, api } = await mountPage({ searchProvider: "tavily" });
+        const autoInput = wrapper
+            .findAll("input")
+            .find((r) => (r.element as HTMLInputElement).value === "auto")!;
+        await autoInput.setValue(true);
+        await flushPromises();
+        expect(api.setThinking).toHaveBeenCalledTimes(1);
+        expect(api.setThinking).toHaveBeenCalledWith("auto");
+        // 思考模式是独立通道：不能顺手把 config.json 的模型/搜索字段重写一遍
+        expect(api.setModelConfig).not.toHaveBeenCalled();
+        expect(thinkingRadio(wrapper)).toBe("auto");
+    });
+
+    it("外部改了 config.json 的 thinking.mode（如 self_update）时界面跟着刷新", async () => {
+        const { wrapper, api } = await mountPage({});
+        expect(thinkingRadio(wrapper)).toBe("off");
+        // 模拟主进程广播 config:changed：此时文件里的 thinking.mode 已是 on
+        const cb = api.onModelConfigChanged.mock.calls[0][0] as (cfg: ModelConfigFile) => void;
+        api.getThinking.mockResolvedValue("on");
+        cb({});
+        await flushPromises();
+        expect(thinkingRadio(wrapper)).toBe("on");
+    });
+
+    it("setThinking 失败时回滚到原档位并给出错误（不显示没生效的开关）", async () => {
+        const { wrapper, api } = await mountPage({});
+        api.setThinking.mockRejectedValueOnce(new Error("写盘失败"));
+        const onInput = wrapper
+            .findAll("input")
+            .find((r) => (r.element as HTMLInputElement).value === "on")!;
+        await onInput.setValue(true);
+        await flushPromises();
+        expect(wrapper.text()).toContain("写盘失败");
+        expect(thinkingRadio(wrapper)).toBe("off");
     });
 });

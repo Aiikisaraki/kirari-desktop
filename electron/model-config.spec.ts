@@ -31,8 +31,10 @@ import {
     addModelProfile,
     activateModelProfile,
     deleteModelProfile,
+    getThinking,
     listModelProfiles,
     readModelConfigFile,
+    setThinking,
     updateModelProfile,
 } from "./model-config";
 import { readModels } from "./models/modelsFile";
@@ -192,6 +194,34 @@ describe("model-config 多模型", () => {
         expect(items[0].hasKey).toBe(true);
         expect(items[0].keyMasked).toBe("sk-******9876");
         expect(JSON.stringify(items)).not.toContain("sk-very-secret-key-9876");
+    });
+
+    it("思考模式：缺省 off，可存 auto/on，坏值一律回到 off（只碰 thinking 键）", () => {
+        // 老配置没有 thinking 字段 → 默认 off（桌宠场景默认该关思考）
+        expect(getThinking()).toBe("off");
+        seedConfig({ model: "m", key: "k", endpoint: "https://a/v1", searchProvider: "tavily" });
+
+        expect(setThinking("on")).toBe("on");
+        expect(getThinking()).toBe("on");
+        expect(setThinking("auto")).toBe("auto");
+        expect(getThinking()).toBe("auto");
+        // 认不出来的值不能写进去（否则聊天参数会拿到一个空档位）
+        expect(setThinking("nonsense")).toBe("off");
+        expect(getThinking()).toBe("off");
+        expect(readModelConfigFile().thinking?.mode).toBe("off");
+
+        // 只碰 thinking：模型/搜索字段原样保留
+        const cfg = readModelConfigFile();
+        expect(cfg.model).toBe("m");
+        expect(cfg.searchProvider).toBe("tavily");
+        // 外部手写的同层其它键也不该被吃掉
+        seedConfig({ thinking: { mode: "on", note: "手写的备注" } });
+        expect(getThinking()).toBe("on");
+        setThinking("auto");
+        // thinking 的类型只声明了 mode；同层手写键属于「允许挂载」的那类字段，
+        // 这里按索引签名读它，断言 setThinking 不会把整块对象覆盖掉。
+        const thinkingRaw = readModelConfigFile().thinking as Record<string, unknown> | undefined;
+        expect(thinkingRaw?.note).toBe("手写的备注");
     });
 
     it("外部编辑把 models.json 写坏 → 懒自愈当没有，不崩", () => {

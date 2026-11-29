@@ -21,6 +21,11 @@ contextBridge.exposeInMainWorld("tokenApi", {
   onModelConfigChanged: (cb: (cfg: ModelConfigFile) => void): void => {
     ipcRenderer.on("config:changed", (_event, cfg: ModelConfigFile) => cb(cfg));
   },
+  // 思考模式单独一条通道：config.json 的 thinking.mode 是嵌套对象，
+  // 走 setModelConfig 的顶层字符串补丁会写坏。
+  getThinking: (): Promise<"off" | "auto" | "on"> => ipcRenderer.invoke("config:get-thinking"),
+  setThinking: (mode: "off" | "auto" | "on"): Promise<"off" | "auto" | "on"> =>
+    ipcRenderer.invoke("config:set-thinking", mode),
   // 多模型：列表（掩码）/ 添加 / 编辑 / 删除 / 设为当前
   listModels: (): Promise<unknown> => ipcRenderer.invoke("models:list"),
   addModel: (p: { name: string; endpoint: string; model: string; key: string }): Promise<number> =>

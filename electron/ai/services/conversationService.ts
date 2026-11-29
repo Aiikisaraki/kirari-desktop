@@ -32,6 +32,9 @@ import * as social from "./social";
 import * as selfOps from "./selfOps";
 import * as locationSvc from "./locationService";
 import { streamChatCompletion, polishToolResult } from "../reply/streaming";
+// 思考模式 → 真实请求参数（2026-11-26：旧实现只改提示词，开关是假的）。
+// 与核心版 src/services/reply/thinking.js 逐字对齐，改一端必须同步另一端。
+import * as thinkingMode from "../reply/thinking";
 import * as dailyBriefing from "./dailyBriefingService";
 import * as knowledgeRetrieval from "../knowledge/retrievalService";
 // 阶段 D：统一能力注册表（scope 隔离 + 超时 + 截断），SKILL.md 目录摘要。
@@ -648,6 +651,10 @@ export async function getReply(options: GetReplyOptions): Promise<ReplyResult> {
         const runner = new AgentRunner<ReplyResult>(profile);
         const finalReply = await runner.run(async (round, r) => {
             let completion;
+            // 本轮实际发出的 max_tokens（tokensForMode 的结果）。
+            // 声明在 try 外：下面「思考吃光预算/截断」的告警要用它报出真实预算，
+            // 而模型调用成功后才会赋值（调用抛错时告警根本不会走到）。
+            let tokensForThisCall = 0;
             try {
                 const useTools = allTools.length && !toolsDisabled && !degenerateLoop;
                 // 调用模型前落一条 request：payload.messages 是当时完整数组的逐字深拷贝，
@@ -670,15 +677,23 @@ export async function getReply(options: GetReplyOptions): Promise<ReplyResult> {
                         messages: JSON.parse(JSON.stringify(messages)),
                     },
                 });
+                // 思考模式落到**真实请求参数**上（不只是改提示词）。
+                // 推理模型的 thinking 也算进 max_tokens，所以预算要同步放大，
+                // 否则会出现「想了半天但正文为空」——线上已经踩过。
+                const thinkingModeNow = getThinking();
+                tokensForThisCall = thinkingMode.tokensForMode(profile.maxTokens, thinkingModeNow);
                 completion = await streamChatCompletion(
                     aiContext.openai,
-                    {
-                        model: aiContext.model,
-                        messages,
-                        tools: useTools ? allTools : undefined,
-                        tool_choice: useTools ? toolChoice : undefined,
-                        max_tokens: profile.maxTokens,
-                    },
+                    thinkingMode.withReasoning(
+                        {
+                            model: aiContext.model,
+                            messages,
+                            tools: useTools ? allTools : undefined,
+                            tool_choice: useTools ? toolChoice : undefined,
+                            max_tokens: tokensForThisCall,
+                        },
+                        thinkingModeNow,
+                    ),
                     { signal: controller.signal, onDelta },
                 );
             } catch (e) {
@@ -689,9 +704,17 @@ export async function getReply(options: GetReplyOptions): Promise<ReplyResult> {
                 if (!toolsDisabled && allTools.length && toolErr) {
                     console.warn(`[aiReply] 端点/模型不支持工具调用（${errMsg}），降级为纯文本重试`);
                     toolsDisabled = true;
+                    const retryMode = getThinking();
                     completion = await streamChatCompletion(
                         aiContext.openai,
-                        { model: aiContext.model, messages, max_tokens: profile.maxTokens },
+                        thinkingMode.withReasoning(
+                            {
+                                model: aiContext.model,
+                                messages,
+                                max_tokens: thinkingMode.tokensForMode(profile.maxTokens, retryMode),
+                            },
+                            retryMode,
+                        ),
                         { signal: controller.signal, onDelta },
                     );
                 } else if (aborted) {
@@ -736,6 +759,40 @@ export async function getReply(options: GetReplyOptions): Promise<ReplyResult> {
                     `content=${(msg.content || "").length} reasoning=${completion._reasoningContent.length} ` +
                     `chunks=${completion._chunkCount} tool_calls=${msg.tool_calls?.length || 0}`,
             );
+
+            // ── 截断与「思考吃光预算」的现场记录（2026-11-26）──────────────
+            // 实测：复杂问题上 reasoning 会吃 2500~5700 token。旧配置 max_tokens=1500
+            // 导致正文输出 0 字、finish_reason=length，然后静默走兜底模板话 ——
+            // 用户看到的就是「她想了半天却没说话，感觉有点蠢」。
+            // 这里显式记下来，出问题能一眼定位，而不是靠猜。
+            try {
+                const _fin = completion.choices && completion.choices[0] && completion.choices[0].finish_reason;
+                const _msg =
+                    (completion.choices && completion.choices[0] && completion.choices[0].message) || {};
+                const _content = _msg.content || "";
+                const _reasoning = completion._reasoningContent || "";
+                if (thinkingMode.starvedByReasoning(_content, _reasoning)) {
+                    console.warn(
+                        "[aiReply] ⚠️ 正文为空但思考 " +
+                            _reasoning.length +
+                            " 字 —— 预算被思考吃光了" +
+                            "（max_tokens=" +
+                            tokensForThisCall +
+                            "）。这轮只能用兜底话术，下一轮请提高预算或降低思考档。",
+                    );
+                } else if (thinkingMode.isTruncated(_fin)) {
+                    console.warn(
+                        "[aiReply] ⚠️ 输出被预算截断 finish=length content=" +
+                            _content.length +
+                            " reasoning=" +
+                            _reasoning.length +
+                            " max_tokens=" +
+                            tokensForThisCall,
+                    );
+                }
+            } catch {
+                /* 观测失败不影响主流程 */
+            }
 
             messages.push(msg);
 

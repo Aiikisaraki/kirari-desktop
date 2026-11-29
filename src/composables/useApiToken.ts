@@ -12,10 +12,16 @@ interface ModelConfigFile {
     seeded?: boolean;
 }
 
+/** 思考模式三档（与 electron/ai/reply/thinking.ts、electron/model-config.ts 一致）。 */
+export type ThinkingMode = 'off' | 'auto' | 'on';
+
 interface TokenApiBridge {
     getModelConfig(): Promise<ModelConfigFile>;
     setModelConfig(patch: Partial<ModelConfigFile>): Promise<ModelConfigFile>;
     onModelConfigChanged(cb: (cfg: ModelConfigFile) => void): void;
+    /** 思考模式走独立通道：config.json 的 thinking.mode 是嵌套对象，不能混进字符串补丁。 */
+    getThinking?(): Promise<ThinkingMode>;
+    setThinking?(mode: ThinkingMode): Promise<ThinkingMode>;
     // 多模型
     listModels(): Promise<{ items: ModelListItem[]; activeId: number | null }>;
     addModel(p: { name: string; endpoint: string; model: string; key: string }): Promise<number>;
@@ -135,6 +141,27 @@ export function useApiToken() {
         }
     }
 
+    // ---- 思考模式（config.json 的 thinking.mode）----
+    async function getThinking(): Promise<ThinkingMode> {
+        const v = await getBridge().getThinking?.();
+        return v === 'on' || v === 'auto' ? v : 'off';
+    }
+
+    async function setThinking(mode: ThinkingMode): Promise<ThinkingMode> {
+        isLoading.value = true;
+        error.value = '';
+        try {
+            const saved = await getBridge().setThinking?.(mode);
+            // 老版本主进程没有这条通道时，按用户点的档位回显，避免界面回弹成 off。
+            return saved === 'on' || saved === 'auto' ? saved : mode;
+        } catch (err) {
+            error.value = err instanceof Error ? err.message : '保存失败';
+            throw err;
+        } finally {
+            isLoading.value = false;
+        }
+    }
+
     // ---- 多模型 ----
     async function listModels() {
         return getBridge().listModels();
@@ -190,6 +217,8 @@ export function useApiToken() {
         getModelConfig,
         setModelConfig,
         onModelConfigChanged,
+        getThinking,
+        setThinking,
         listModels,
         addModel,
         updateModel,
