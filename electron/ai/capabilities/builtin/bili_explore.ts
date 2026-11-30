@@ -6,6 +6,7 @@ import { getService } from "../../../extensions/host";
 import * as db from "../../db/storage";
 import { remember } from "../../services/memory";
 import * as presenceSchedule from "../../presence/presenceSchedule";
+import { readSeenBvids, readRecentlySharedTitles } from "../../biliDigest";
 
 const SERVICE_ID = "bili.explore";
 const KEY = "bili_interaction";
@@ -91,6 +92,15 @@ export async function shareAfterBrowse(
     .filter((t) => !!t && String(t).trim())
     .slice(0, SHARE_TITLES_MAX);
   if (!picked.length) return { fired: false, reason: "no titles" };
+  // ── 防重复：告诉她最近已经说过哪些（2026-11-30 报障）──────────────
+  //   「为什么总是在重复和我分享过的东西，就有一种记忆没打通的感觉」
+  //   discover 不传 seenBvids → 每次挑的还是同一批（上面已修）；
+  //   这里补另一半：提示词里完全没有「你最近说过什么」，她不知道自己在重复。
+  //   不硬拦 —— 让她知情，她会自己换话题或干脆不说。
+  let recentlyShared: string[] = [];
+  try {
+    recentlyShared = readRecentlySharedTitles({ days: 2, limit: 5 });
+  } catch { /* 读不到不影响分享 */ }
   const prompt = [
     '【刚看完B站，可能想跟他说说】',
     '你刚从B站回来，看到这些：' + picked.join('、') + '。',
@@ -99,9 +109,15 @@ export async function shareAfterBrowse(
     '· 最多两三句，一行一个念头。',
     '· 他可能不回，别追。',
     '· 别说这是「系统让我发的」，也别说「刚才刷到了」这种旁白腔 —— 就像你平时跟他聊天的样子。',
-  ].join('\n');
+  ];
+  if (recentlyShared.length) {
+    prompt.push('· ⚠️ 这些你最近**已经跟他说过**了：' + recentlyShared.map((t) => '《' + t + '》').join('、') + '。');
+    prompt.push('  **不要重复讲同一件事** —— 换个角度可以，但别像没说过一样重来一遍。');
+    prompt.push('  如果这次看到的都是旧话题、没什么新东西可说，**就跳过不说**，这比重复强。');
+  }
+  const finalPrompt = prompt.join('\n');
   return presenceSchedule.proactiveWithTiming(Number(uid) || 1, now, {
-    prompt,
+    prompt: finalPrompt,
     timing: 'after_browse',
     chance: 0.5,
   });
@@ -185,7 +201,7 @@ async function dispatch(args: any, ctx: any): Promise<any> {
       let knownPersons: string[] = [];
       try { const rows = await db.listPeople(); knownPersons = (rows||[]).filter((p:any)=>p&&['owner','family','friend'].includes(p.role)).flatMap((p:any)=>[p.displayName,p.alias,p.personKey].filter(Boolean).map(String)).filter((x:string)=>x.length>=2); } catch {}
       const result: any = action === 'discover'
-        ? await svc.discover({ seenBvids: a.seenBvids || [], count: Number(a.count) || 3, knownPersons })
+        ? await svc.discover({            // 自动带上「她最近看过的」：不传的话每次挑出来的都是同一批热门，            // 用户看到的就是「天天说所罗门群岛」（2026-11-30 报障）。            // 工具显式给了 seenBvids 就以它为准，否则从记忆库反查。            seenBvids: (a.seenBvids && a.seenBvids.length) ? a.seenBvids : readSeenBvids({ days: 7 }),            count: Number(a.count) || 3,            knownPersons,        })
         : await svc.explore({ keyword: String(a.keyword||''), takeaway: String(a.takeaway||''), knownPersons });
       const written: any[] = [];
       for (const ob of (result.observations || [])) {
@@ -204,7 +220,7 @@ async function dispatch(args: any, ctx: any): Promise<any> {
         const content = mark + ob.text + (ob.bvid ? '（' + ob.bvid + '）' : '');
         const r = await remember({ content, scope: 'self', source: 'observed', kind: 'event', visibility: 'private', importance: 4 }, ctx);
         if (r?.ok) written.push({ id: r.id, text: ob.text, bvid: ob.bvid });
-      }      // ── 看完之后：她可能想跟你说说 ────────────────────────────────
+      }      // ── 看完之后：她可能想跟你说说 ────────────────────────────────
       // 只给自主浏览（见 isAutonomousBrowse）。主人当面叫她去时她本来就要回话，别再抢一句。
       if (action === 'discover' && isAutonomousBrowse(ctx)) {
         try {

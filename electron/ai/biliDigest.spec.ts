@@ -14,7 +14,7 @@ import path from "node:path";
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kirari-digest-spec-"));
 
 import * as storage from "./db/storage";
-import { parseNote, toDbTime, readRecentNotes, buildDigestBlock } from "./biliDigest";
+import { parseNote, toDbTime, readRecentNotes, buildDigestBlock, readSeenBvids, readRecentlySharedTitles } from "./biliDigest";
 
 beforeAll(() => {
     storage.initDatabase(path.join(tmpDir, "pet_sessions.db"));
@@ -102,4 +102,4 @@ describe("端到端：写库 → 摘要捞得出", () => {
     it("窗口内没有记录时返回空串（不塞空标题）", () => {
         expect(buildDigestBlock({ now: Date.now() + 365 * 24 * 3600 * 1000, days: 1 })).toBe("");
     });
-});
+});describe("去重：她不该反复分享同一批视频（2026-11-30 报障）", () => {    it("readSeenBvids 从记忆里反查看过的 BV", () => {        const db = storage.getDb();        const now = Date.now();        const nowUtc = new Date(now).toISOString().slice(0, 19).replace("T", " ");        const insert = (c: string) =>            db.prepare(                "INSERT INTO memories (subject, kind, content, visibility, source, importance, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",            ).run("self::1", "event", c, "private", "observed", 4, nowUtc, nowUtc);        insert("[B站见闻·她自己的经历] 刷到《测试A》（科技）（BV1aaa111bbb）");        insert("[B站见闻·她自己的经历] 刷到《测试B》（搞笑）（BV1ccc333ddd）");        const seen = readSeenBvids({ now, days: 7 });        expect(seen.length).toBeGreaterThanOrEqual(2);        expect(seen).toContain("BV1aaa111bbb");        expect(seen).toContain("BV1ccc333ddd");        // Set 语义：不应有重复        expect(new Set(seen).size).toBe(seen.length);    });    it("readRecentlySharedTitles 只取她自己说过的话里的标题", () => {        const db = storage.getDb();        const insertMsg = (role: string, c: string) =>            db.prepare("INSERT INTO messages (session_id, role, content) VALUES (?,?,?)").run("dedup-s1", role, c);        insertMsg("assistant", "那个《重复测试标题》我也看了");        insertMsg("user", "《用户说的不该被算进去》");        const shared = readRecentlySharedTitles({ days: 2, limit: 10 });        expect(shared).toContain("重复测试标题");        expect(shared).not.toContain("用户说的不该被算进去");    });    it("discover 调用必须自动带 seenBvids（静态检查）", () => {        const src = fs.readFileSync(            path.resolve(__dirname, "capabilities/builtin/bili_explore.ts"),            "utf8",        );        expect(src).toContain("readSeenBvids({ days: 7 })");        expect(src).toContain("readRecentlySharedTitles");        expect(src).toContain("已经跟他说过");    });});

@@ -153,4 +153,76 @@ export function buildDigestBlock(opts: { now?: number; days?: number; limit?: nu
             '**细节真想不起来就说想不起来，不要编**：说「具体讲啥我记不清了」比编一个假的强。',
     );
     return lines.join('\n');
-}
+}
+/**
+ * 取出「她最近看过的一批 BV 号」，让 discover 跳过重复内容。
+ *
+ * ── 为什么需要它（2026-11-30 用户报障，与核心版同一处修复）──────────
+ *   「为什么总是在重复和我分享过的东西，就有一种记忆没打通的感觉」
+ *
+ * 扩展的 discover 支持 seenBvids 过滤，但调用方从来不传 ——
+ * 每次把同一批热门重新排一遍，挑出来的自然是同样那几条。
+ * 这不是「模型忘了自己说过」，是**她根本没有「看过什么」这个态**。
+ */
+export function readSeenBvids(opts: { now?: number; days?: number } = {}): string[] {
+    const now = Number.isFinite(Number(opts.now)) ? Number(opts.now) : Date.now();
+    const days = Math.max(1, Number(opts.days) || 7);
+    const since = toDbTime(now - days * 24 * 3600 * 1000);
+    let rows: Array<{ content: string }> = [];
+    try {
+        const d = db.getDb();
+        rows = d
+            .prepare(
+                'SELECT content FROM memories WHERE deleted = 0 AND content LIKE ? AND created_at >= ?' + ' ORDER BY id DESC LIMIT 200',
+            )
+            .all(MARK + '%', since) as Array<{ content: string }>;
+    } catch (e) {
+        console.warn('[biliDigest] 读已看过列表失败（已忽略）:', (e as Error)?.message || e);
+        return [];
+    }
+    const out = new Set<string>();
+    for (const row of rows) {
+        const m = String(row.content || '').match(/BV[0-9A-Za-z]{10}/);
+        if (m) out.add(m[0]);
+    }
+    return [...out];
+}
+
+/**
+ * 取「最近已经跟主人说过的 B 站内容标题」，用于防重复分享。
+ *
+ * 她的记忆里有「看过什么」，却没有「跟他说过什么」这条线 ——
+ * 所以就算换成新视频，她也可能把旧话题再讲一遍。
+ * 这里从聊天记录反查她引用过的《标题》，拼进提示让她自己避开。
+ */
+export function readRecentlySharedTitles(opts: { now?: number; days?: number; limit?: number } = {}): string[] {
+    const now = Number.isFinite(Number(opts.now)) ? Number(opts.now) : Date.now();
+    const days = Math.max(1, Number(opts.days) || 2);
+    const limit = Math.max(1, Math.min(20, Number(opts.limit) || 6));
+    const since = toDbTime(now - days * 24 * 3600 * 1000);
+    let rows: Array<{ content: string }> = [];
+    try {
+        const d = db.getDb();
+        rows = d
+            .prepare(
+                "SELECT content FROM messages WHERE role = 'assistant' AND timestamp >= ? ORDER BY id DESC LIMIT 80",
+            )
+            .all(since) as Array<{ content: string }>;
+    } catch (e) {
+        console.warn('[biliDigest] 读最近分享失败（已忽略）:', (e as Error)?.message || e);
+        return [];
+    }
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const row of rows) {
+        const s = String(row.content || '');
+        const re = /《([^》]{2,60})》/g;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(s)) !== null) {
+            const t = m[1].trim();
+            if (t && !seen.has(t)) { seen.add(t); out.push(t); }
+            if (out.length >= limit) return out;
+        }
+    }
+    return out;
+}
