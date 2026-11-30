@@ -189,12 +189,22 @@ async function dispatch(args: any, ctx: any): Promise<any> {
         : await svc.explore({ keyword: String(a.keyword||''), takeaway: String(a.takeaway||''), knownPersons });
       const written: any[] = [];
       for (const ob of (result.observations || [])) {
-        const check = await svc.isSafeBiliMemory({ text: ob.text || '', knownPersons });
+        // ⚠️ 第三个参数 publicContent=true：这段文本来自**公开作品**（标题/简介），
+        // 不是私聊里提到的熟人。默认模式的激进正则会把「长达数小时！」「@某某 的合作」
+        // 这类正常标题判死 —— 见闻全被拦掉，她就永远「什么都不记得」。
+        const check = await svc.isSafeBiliMemory({ text: ob.text || '', knownPersons, publicContent: true });
         if (!check.safe) continue;
-        const r = await remember({ content: '[B站见闻·只谈自己的感受] ' + ob.text, scope: 'self', source: 'observed', kind: 'event', visibility: 'private', importance: 3 }, ctx);
-        if (r?.ok) written.push({ id: r.id, text: ob.text });
-      }
-      // ── 看完之后：她可能想跟你说说 ────────────────────────────────
+        // 标记与格式必须和核心版逐字一致，否则 biliDigest 解析不出来：
+        //   · 用「她自己的经历」而非「只谈自己的感受」——后者是旧口径；
+        //   · 正文带 BV 号，主人问「哪个视频」时她得能报得出来；
+        //   · importance 4：见闻是她自己的经历，比普通事件更该被想起来。
+        const mark = action === 'explore'
+          ? '[B站探索·关键词「' + String(a.keyword || '') + '」] '
+          : '[B站见闻·她自己的经历] ';
+        const content = mark + ob.text + (ob.bvid ? '（' + ob.bvid + '）' : '');
+        const r = await remember({ content, scope: 'self', source: 'observed', kind: 'event', visibility: 'private', importance: 4 }, ctx);
+        if (r?.ok) written.push({ id: r.id, text: ob.text, bvid: ob.bvid });
+      }      // ── 看完之后：她可能想跟你说说 ────────────────────────────────
       // 只给自主浏览（见 isAutonomousBrowse）。主人当面叫她去时她本来就要回话，别再抢一句。
       if (action === 'discover' && isAutonomousBrowse(ctx)) {
         try {

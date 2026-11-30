@@ -64,6 +64,7 @@ import { buildPresenceBlock, buildPaceBlock, loadOrInitPresenceState, isOwnerLoc
 import { computeSpeakingDesire, buildDesireBlock } from "../reply/speakingDesire";
 import { buildPersonaEcho } from "../reply/persona";
 import { effectiveDrives, energyAt } from "../presence/mood";
+import { buildDigestBlock } from "../biliDigest";
 
 // 工具循环参数已从硬编码常量收进 config.json 的 agentProfile（阶段 B）。
 // 数值逐字等于改造前的 MAX_ROUNDS=5 / max_tokens=1500 / 超时 60s+15s*轮-封顶120s。
@@ -446,6 +447,22 @@ export async function getReply(options: GetReplyOptions): Promise<ReplyResult> {
             console.warn("[aiReply] 在场感注入失败（已忽略）:", e instanceof Error ? e.message : e);
         }
 
+
+        // ── 她最近在B站看过什么（与核心版同一处断点的修复）─────────────────
+        // 根因不是没写进库，而是**注入路径只认关键词**：buildMemoryBlock 按当前这句
+        // 问话做相关度打分，「你今天看过什么」跟记忆正文一个词都不重合，
+        // 于是那段记忆根本不进上下文。数据在库里，她却答不上来。
+        //
+        // 这里给「她自己的经历」单开一条时间线注入：最近 2 天的见闻做成很短的摘要块。
+        // 只给主人本人的私聊注入：见闻是她和主人之间的经历，群里不该被搬出来。
+        try {
+            if (isOwnerLocalSession(sessionId)) {
+                const digest = buildDigestBlock({ days: 2, limit: 6 });
+                if (digest) systemPrompt += "\n" + digest;
+            }
+        } catch (e) {
+            console.warn("[aiReply] B站见闻摘要注入失败（已忽略）:", e instanceof Error ? e.message : e);
+        }
         // 设备与工具执行位置：让她知道「组网里还有哪些机器、怎么点名换机器」。
         // 默认在哪台执行由 services/toolRouting 在服务端判定（不靠模型自觉），
         // 这段只是让「点名某个叶子」对模型可见可用。单机安装不注入。
