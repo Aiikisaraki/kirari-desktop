@@ -136,11 +136,39 @@ export function readRecentNotes(opts: {
 export function buildDigestBlock(opts: { now?: number; days?: number; limit?: number } = {}): string {
     const notes = readRecentNotes(opts);
     if (!notes.length) return '';
-    const days = Math.max(1, Number(opts.days) || 1);
-    const when = days > 1 ? '最近' : '今天';
-    const lines = ['', '', '【你' + when + '在B站看过什么 · 你自己的经历】'];
+    const nowMs = Number.isFinite(Number(opts.now)) ? Number(opts.now) : Date.now();
+
+    // ── 给每条标注「是哪天的」（2026-12-02 用户报障，与核心版同一修复）────
+    //
+    // 用户问「今天没有刷视频嘛」，她答「刷了，但今天能读出来的还是空的」。
+    // 不是没注入：块头写「你最近在B站看过什么」，6 条里前 3 条今天、后 3 条昨天，
+    // 混在一起没有日期。她说「最近」都对，被问「今天」就无从判断 ——
+    // 于是自己编了「读出来是空的」这种机制解释。**她不是不记得，是没被告知哪条是哪天。**
+    const dayKey = (ms: number) => {
+        const d = new Date(ms);
+        return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    };
+    const todayKey = dayKey(nowMs);
+    const yesterdayKey = dayKey(nowMs - 24 * 3600 * 1000);
+    // at 是库里 UTC 字符串（YYYY-MM-DD HH:MM:SS），先转本地日期再比。
+    const labelFor = (at?: string) => {
+        if (!at) return '';
+        const ms = Date.parse(String(at).replace(' ', 'T') + 'Z');
+        if (!Number.isFinite(ms)) return '';
+        const k = dayKey(ms);
+        if (k === todayKey) return '今天';
+        if (k === yesterdayKey) return '昨天';
+        return k.slice(5).replace('-', '月') + '日';
+    };
+    const hasToday = notes.some((n) => labelFor(n.at) === '今天');
+    const lines = [
+        '',
+        '',
+        '【你' + (hasToday ? '今天和最近' : '最近') + '在B站看过什么 · 你自己的经历】',
+    ];
     for (const n of notes) {
-        let line = '· 《' + n.title + '》';
+        const lb = labelFor(n.at);
+        let line = '· ' + (lb ? '[' + lb + '] ' : '') + '《' + n.title + '》';
         if (n.category) line += '（' + n.category + '）';
         if (n.owner) line += ' — ' + n.owner;
         if (n.bvid) line += ' ' + n.bvid;
@@ -148,12 +176,16 @@ export function buildDigestBlock(opts: { now?: number; days?: number; limit?: nu
         if (n.desc && n.desc !== '-' && n.desc.length >= 4) lines.push('  ' + n.desc);
     }
     lines.push(
-        '这些是你自己刷到的，不是别人告诉你的。被问起时按上面说——' +
+        '这些是你自己刷到的，不是别人告诉你的。' +
+            '**被问「今天刷了什么」时，就照标着「今天」的那几条答**；' +
+            '标着「昨天」或更早的，是以前看的，别当成今天的说。' +
             '记得标题就报标题，记得内容就讲内容。' +
-            '**细节真想不起来就说想不起来，不要编**：说「具体讲啥我记不清了」比编一个假的强。',
+            '**细节真想不起来就说想不起来，不要编**：说「具体讲啥我记不清了」比编一个假的强。' +
+            '**不要编造「读不出来/素材是空的」这类机制解释** —— 上面列的就是你看到的全部，有就说有，没有就说没有。',
     );
     return lines.join('\n');
-}
+}
+
 /**
  * 取出「她最近看过的一批 BV 号」，让 discover 跳过重复内容。
  *

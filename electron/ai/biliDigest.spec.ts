@@ -103,3 +103,22 @@ describe("端到端：写库 → 摘要捞得出", () => {
         expect(buildDigestBlock({ now: Date.now() + 365 * 24 * 3600 * 1000, days: 1 })).toBe("");
     });
 });describe("去重：她不该反复分享同一批视频（2026-11-30 报障）", () => {    it("readSeenBvids 从记忆里反查看过的 BV", () => {        const db = storage.getDb();        const now = Date.now();        const nowUtc = new Date(now).toISOString().slice(0, 19).replace("T", " ");        const insert = (c: string) =>            db.prepare(                "INSERT INTO memories (subject, kind, content, visibility, source, importance, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",            ).run("self::1", "event", c, "private", "observed", 4, nowUtc, nowUtc);        insert("[B站见闻·她自己的经历] 刷到《测试A》（科技）（BV1aaa111bbb）");        insert("[B站见闻·她自己的经历] 刷到《测试B》（搞笑）（BV1ccc333ddd）");        const seen = readSeenBvids({ now, days: 7 });        expect(seen.length).toBeGreaterThanOrEqual(2);        expect(seen).toContain("BV1aaa111bbb");        expect(seen).toContain("BV1ccc333ddd");        // Set 语义：不应有重复        expect(new Set(seen).size).toBe(seen.length);    });    it("readRecentlySharedTitles 只取她自己说过的话里的标题", () => {        const db = storage.getDb();        const insertMsg = (role: string, c: string) =>            db.prepare("INSERT INTO messages (session_id, role, content) VALUES (?,?,?)").run("dedup-s1", role, c);        insertMsg("assistant", "那个《重复测试标题》我也看了");        insertMsg("user", "《用户说的不该被算进去》");        const shared = readRecentlySharedTitles({ days: 2, limit: 10 });        expect(shared).toContain("重复测试标题");        expect(shared).not.toContain("用户说的不该被算进去");    });    it("discover 调用必须自动带 seenBvids（静态检查）", () => {        const src = fs.readFileSync(            path.resolve(__dirname, "capabilities/builtin/bili_explore.ts"),            "utf8",        );        expect(src).toContain("readSeenBvids({ days: 7 })");        expect(src).toContain("readRecentlySharedTitles");        expect(src).toContain("已经跟他说过");    });});
+describe("日期标注：能回答「今天刷了什么」（2026-12-02 报障）", () => {
+    it("今天/昨天分别标注", () => {
+        const db = storage.getDb();
+        const now = new Date('2026-12-02T12:00:00+08:00').getTime();
+        const utc = (ms: number) => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+        const ins = (title: string, ms: number) =>
+            db.prepare(
+                "INSERT INTO memories (subject,kind,content,visibility,source,importance,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+            ).run('self::1','event','[B站见闻·她自己的经历] 刷到《'+title+'》（测试）', 'private','observed',4, utc(ms), utc(ms));
+        ins('日期测试甲', now - 2 * 3600 * 1000);
+        ins('日期测试乙', now - 30 * 3600 * 1000);
+
+        const block = buildDigestBlock({ now, days: 3, limit: 10 });
+        expect(block).toContain('[今天] 《日期测试甲》');
+        expect(block).toContain('[昨天] 《日期测试乙》');
+        expect(block).toContain('就照标着「今天」的那几条答');
+        expect(block).toContain('不要编造');
+    });
+});
