@@ -72,7 +72,7 @@ export class ServiceRegistry {
      * 方法调用的参数约定：调用方传什么就作为 { args: [...] } 转发给 sidecar，
      * 由扩展包自己解释。这样宿主不需要为每个服务写 DTO。
      */
-    get<T extends object>(id: string): T | null {
+    get<T extends object>(id: string, conversationContext?: unknown): T | null {
         const entry = this.entries.get(id);
         if (!entry) return null;
         const { runtime } = entry;
@@ -81,7 +81,7 @@ export class ServiceRegistry {
                 if (typeof prop !== "string") return undefined;
                 if (RESERVED_PROPS.has(prop)) return undefined;
                 if (prop === "packId") return entry.descriptor.packId;
-                return (...args: unknown[]) => runtime.callService(id, prop, { args });
+                return (...args: unknown[]) => runtime.callService(id, prop, conversationContext === undefined ? { args } : { args, conversationContext });
             },
         });
     }

@@ -15,6 +15,7 @@ import {
     type CapabilityInput,
 } from "kirari-agent";
 import * as toolRouting from "../services/toolRouting";
+import { serializeCapabilityResult } from "./serializeResult";
 
 const registry = new CapabilityRegistry();
 const executorById = new Map<string, (args: any, ctx: any) => Promise<any> | any>();
@@ -240,7 +241,7 @@ export async function dispatch(
     try {
         const raw = await withTimeout(Promise.resolve(executor(routeArgs, ctx)), timeoutMs, realName);
         return {
-            content: routeNote + truncateResult(String(raw), cap.truncateChars),
+            content: routeNote + truncateResult(serializeCapabilityResult(raw), cap.truncateChars),
             isError: false,
             capability: cap,
         };

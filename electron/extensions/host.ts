@@ -163,6 +163,6 @@ export function getExtensionHost(): ExtensionHost | null {
 }
 
 /** 便捷取服务：宿主没起来时同样返回 null。 */
-export function getService<T extends object>(id: string): T | null {
-    return currentHost ? currentHost.services.get<T>(id) : null;
+export function getService<T extends object>(id: string, conversationContext?: unknown): T | null {
+    return currentHost ? currentHost.services.get<T>(id, conversationContext) : null;
 }

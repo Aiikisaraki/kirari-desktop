@@ -41,6 +41,7 @@ import * as knowledgeRetrieval from "../knowledge/retrievalService";
 import * as capabilities from "../capabilities/registry";
 import * as skillMd from "../skills/skillMd";
 import { getRecentMessages } from "../db/storage";
+import { buildConversationContext, withConversationContext } from "../conversationContext";
 import type { AiContext } from "../aiContext";
 import type { RetrievedPassage } from "../knowledge/types";
 // 事件流：把「模型看到的东西」收归 append-only 事件流。
@@ -54,6 +55,8 @@ import {
     type AgentProfile,
 } from "kirari-agent";
 import { recorder, beginTurn, endTurn, newTurnId, refreshEnabled } from "../events/recorder";
+import { eventStore } from "../events/store";
+import { loadOwnerVideoReferences } from "../conversationContext";
 import { getAgentProfile, getThinking } from "../../model-config";
 // 阶段 C 任务编排：plan / schedule_reminder 工具分派 + 未完成任务跨轮恢复。
 import * as taskRuntime from "./taskRuntime";
@@ -642,11 +645,32 @@ export async function getReply(options: GetReplyOptions): Promise<ReplyResult> {
             skillCount: Array.isArray(skillPrompts) ? skillPrompts.length : 0,
         });
 
+        // 标准、逐轮上下文快照：能力工具继承同一请求与历史，不再各自猜上下文。
+        // conversationContext 是附加字段，legacy ctx 的模型凭证/路由字段仍原样保留。
+        const localScene = !scene || String(scene.chatType || "local") === "local";
+        const ownerLocal = typeof scene?.isOwner === "boolean" ? scene.isOwner : localScene;
+        // Only the owner-local session may disclose prior successful structured tool results.
+        const references = loadOwnerVideoReferences(sessionId, ownerLocal && localScene, (id) => eventStore.maxSeq(id), (query) => eventStore.query(query));
         const messages: unknown[] = [
             { role: "system", content: buildSystemContent(injector.segments) },
             ...normalizedRecent,
+            ...(references.length ? [{ role: "user", content: `可供当前请求参考的已确认材料：\n${references.slice(0, 8).map((ref) => `${ref.title || ref.id}${ref.uri ? ` (${ref.uri})` : ""}`).join("\n")}` }] : []),
             { role: "user", content: userContent },
         ];
+        const conversationContext = buildConversationContext({
+            sessionId,
+            turnId,
+            request: text,
+            recentMessages: recentMessages.map((m) => ({
+                role: m.role, content: m.content,
+                timestamp: (m as typeof m & { timestamp?: number }).timestamp,
+            })),
+            messages,
+            occurredAt: Date.now(),
+            isOwner: ownerLocal,
+            sceneKind: localScene ? "local" : String(scene?.chatType || "").toLowerCase() === "group" ? "group" : "private",
+            references,
+        });
 
         const correctionMode = detectCorrectionIntent(text);
         // 阶段 D：工具集统一按 scope 从能力注册表列举（内置 + 全局 MCP/技能 + 本 scope 前端工具）。
@@ -949,7 +973,7 @@ export async function getReply(options: GetReplyOptions): Promise<ReplyResult> {
                     // 阶段 D：统一 dispatch 流水线——按 scope 选执行器（内置/全局/本 scope 前端）
                     // + 统一超时 + 统一截断。前端执行器由调用方按 scope 注册进注册表，
                     // 不再用全局 getFrontendToolNames 判断归属（那正是串线根因）。
-                    const dispatched = await capabilities.dispatch(capScope, toolName, args, {
+                    const dispatched = await capabilities.dispatch(capScope, toolName, args, withConversationContext({
                         searchKey: aiContext.searchKey,
                         searchEndpoint: aiContext.searchEndpoint,
                         searchProvider: aiContext.searchProvider,
@@ -981,7 +1005,7 @@ export async function getReply(options: GetReplyOptions): Promise<ReplyResult> {
                         // 主机本机 / QQ / 网页端 → 默认主机自己的；模型点名 → 那台的。
                         // 具体选择在 capabilities/registry 里由 services/toolRouting 判定。
                         sourceDeviceId: sourceDeviceId ? String(sourceDeviceId) : undefined,
-                    });
+                    }, conversationContext));
                     result = dispatched.content;
                 } catch (e) {
                     result = `error: ${e instanceof Error ? e.message : String(e)}`;

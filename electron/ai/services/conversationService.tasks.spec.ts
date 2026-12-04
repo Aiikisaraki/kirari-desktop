@@ -54,6 +54,7 @@ vi.mock("../capabilities/registry", () => ({
     has: (_s: string, name: string) => fakeTools.some((t) => t.function.name === name),
     resolve: (_s: string, name: string) => fakeTools.find((t) => t.function.name === name) ? { name, scope: "builtin", timeoutMs: 30000, truncateChars: 4000 } : undefined,
     dispatch: async (_s: string, name: string, args: unknown, ctx: unknown) => {
+        (globalThis as Record<string, unknown>).__lastDispatchCtx = ctx;
         if (name === "plan") return { content: await taskRuntime.handlePlan(args, ctx as TaskToolCtx), isError: false, capability: null };
         if (name === "schedule_reminder") return { content: await taskRuntime.handleScheduleReminder(args, ctx as TaskToolCtx), isError: false, capability: null };
         if (name === "get_weather") return { content: "上海晴转雨", isError: false, capability: null };
@@ -110,6 +111,13 @@ describe("desktop 完成标志：一条请求完成两步", () => {
         } as never;
         const reply = await getReply({ aiContext, content: "查天气再提醒我带伞", sessionId: "d-e2e" });
         expect(reply.speech).toContain("提醒");
+        const dispatchCtx = (globalThis as Record<string, unknown>).__lastDispatchCtx as Record<string, unknown>;
+        expect(dispatchCtx.uid).toBe(1); // legacy host fields remain available
+        expect(dispatchCtx.conversationContext).toMatchObject({
+            sessionId: "d-e2e", request: "查天气再提醒我带伞",
+            scene: { kind: "local", isOwner: true },
+            trigger: { kind: "user_message" },
+        });
         expect(call).toBe(4);
 
         await recorder.flush();

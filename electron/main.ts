@@ -32,7 +32,9 @@ import { initEngine, shutdownEngine, chat as engineChat, ensureContext } from ".
 import { NetManager } from "kirari-net";
 import type { HostExecutor, RelayBackfill } from "kirari-net";
 import { setupNetIpc } from "./net/ipc";
-import { saveMessage as saveChatMessage, LOCAL_UID } from "./ai/db/storage";
+import { getRecentMessages, saveMessage as saveChatMessage, LOCAL_UID } from "./ai/db/storage";
+import { buildProactiveRunnerMessages, createProactiveConversationContext, createSafeConversationContextProvider, runProactiveSingleStep } from "./ai/conversationContext";
+import { isOwnerLocalSession } from "./ai/presence/presenceHooks";
 import { readInteraction, writeInteraction } from "./biliIpc";
 import { ensureLocalSessionId } from "./ai/local-session";
 import { migrateLegacyChatJson } from "./ai/migrate/legacy-chat";
@@ -3085,7 +3087,23 @@ app.whenReady().then(async () => {
   // runner：按目的机制的提示词做一次**轻量**模型调用（不走完整 agent 回合——
   // 那会带上全部工具与几万 token，surfcore 的桌宠载体也是这么做的）。
   // 返回 false = 模型说 SKIP / 调用失败 → 调度层按 failed 记账并重试。
+  const proactiveContextProvider = createSafeConversationContextProvider(async (sessionId, limit) => {
+    const rows = await getRecentMessages(sessionId, limit);
+    return rows.map((row) => ({ role: row.role, content: row.content }));
+  });
   presenceSchedule.setPresenceRunner(async ({ prompt }) => {
+    const chat = chatSessionService;
+    const sessionId = chat?.getSessionId() || "";
+    // Read private history only from the currently initialized owner-local chat.
+    const isOwnerLocal = !!sessionId && isOwnerLocalSession(sessionId);
+    const recentTurns = isOwnerLocal
+      ? await proactiveContextProvider.loadRecentTurns({
+          sessionId,
+          limit: 6,
+          scene: { kind: "local", isOwner: true },
+        })
+      : [];
+    if (!isOwnerLocal) console.warn("[presence] 无可靠主人本机会话，主动消息不读取聊天历史");
     const cfg = readModelConfigFile();
     if (!cfg.key || !cfg.model || !cfg.endpoint) return false;
     const ctx = ensureContext({
@@ -3098,21 +3116,24 @@ app.whenReady().then(async () => {
       userid: LOCAL_UID,
     });
     try {
-      const completion = await ctx.openai.chat.completions.create({
-        model: ctx.model,
-        messages: [
-          {
-            role: "system",
-            content:
-              (frontendTools.collectBasePersona() || "") +
-              "\n\n请只输出你要说的话本身（一到两句，口语化）。如果实在没话说，只输出 SKIP 三个字母。" +
-              "\n不要 JSON、不要引号、不要解释、不要提到任何机制或状态。",
-          },
-          { role: "user", content: prompt },
-        ],
-        max_tokens: 200,
-        temperature: 0.9,
+      const parentSessionId = isOwnerLocal ? sessionId : undefined;
+      const contextSessionId = parentSessionId || `presence:${LOCAL_UID}`;
+      const conversationContext = createProactiveConversationContext({
+        sessionId: contextSessionId,
+        parentSessionId,
+        prompt,
+        recentTurns,
+        occurredAt: Date.now(),
       });
+      const completion = await runProactiveSingleStep(
+        { maxRounds: 1, webSearchCap: 0, correctionWebSearchCap: 0, maxTokens: 200, timeoutFloorMs: 1000, timeoutPerRoundMs: 0, timeoutCapMs: 60000 },
+        async () => ctx.openai.chat.completions.create({
+          model: ctx.model,
+          messages: buildProactiveRunnerMessages(frontendTools.collectBasePersona() || "", conversationContext),
+          max_tokens: 200,
+          temperature: 0.9,
+        }),
+      );
       const text = (completion.choices?.[0]?.message?.content || "").trim();
       if (!text || /^SKIP$/i.test(text)) {
         console.log("[presence] 她决定这轮不说话（SKIP）");

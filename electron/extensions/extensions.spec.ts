@@ -164,6 +164,24 @@ describe("服务转发形态", () => {
         expect(callService).toHaveBeenCalledWith("speech.tts", "listVoices", { args: [] });
     });
 
+    it("显式传入会话上下文时仅附加 conversationContext，旧调用形态保持不变", async () => {
+        const callService = vi.fn(async () => undefined);
+        const registry = new ServiceRegistry();
+        registry.register(
+            { id: "context.service", title: "Context", packId: "com.example.demo" },
+            { callService } as never,
+        );
+        const context = { conversationId: "c-1", messages: [{ role: "user", content: "hi" }] };
+        const svc = registry.get<{ run(value: string): Promise<unknown> }>("context.service", context)!;
+
+        await svc.run("payload");
+
+        expect(callService).toHaveBeenCalledWith("context.service", "run", { args: ["payload"], conversationContext: context });
+        const legacy = registry.get<{ run(): Promise<unknown> }>("context.service")!;
+        await legacy.run();
+        expect(callService).toHaveBeenLastCalledWith("context.service", "run", { args: [] });
+    });
+
     it("服务对象对 then/constructor 之类属性返回 undefined（避免被当成 thenable）", () => {
         const registry = new ServiceRegistry();
         registry.register(

@@ -154,7 +154,7 @@ async function dispatch(args: any, ctx: any): Promise<any> {
     return { ok: false, disabled: true, error: 'B站功能总开关已关闭。要让我去B站，先说「开启B站」（需确认）。' };
   }
   const uid = ctx?.uid ?? 1;
-  const svc: any = getService(SERVICE_ID);
+  const svc: any = getService(SERVICE_ID, ctx?.conversationContext);
   if (!svc) return { ok: false, error: 'B站扩展包未安装或未加载（两端共用）' };
 
   if (action === 'popular') return { ok: true, audience: 'owner', videos: ((await svc.popular({ count: Number(a.count) || 5 })) || []).map(fullMeta) };
