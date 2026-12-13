@@ -71,7 +71,17 @@ describe("ownerIdentity · 三入口同一个身份", () => {
             expect(sc.senderId).toBe(OWNER_QQ);
         }
         // 主人 QQ 私聊平台会话 → owner
-        const ownerSc = oi.sceneFromSessionId(`bot-onebot-private:xxx:user:${OWNER_QQ}`) as any;
+        const binding = { id: "onebot", type: "onebot", ownerAccount: OWNER_QQ };
+        const derive = (sid: string) => oi.sceneFromSessionId(sid, "net", [binding]);
+        const ownerSc = derive(`bot-onebot-private:xxx:user:${OWNER_QQ}`);
+        expect(derive(`bot:onebot:user:${OWNER_QQ}`).isOwner).toBe(true);
+        expect(derive(`net:pc:bot:onebot:group:123:user:${OWNER_QQ}`)).toMatchObject({isOwner:false, isGroup:true});
+        binding.ownerAccount = FRIEND_QQ;
+        expect(derive(`bot-onebot-private:${OWNER_QQ}`).isOwner).toBe(false);
+        expect(derive(`bot-onebot-private:${FRIEND_QQ}`).isOwner).toBe(true);
+        binding.ownerAccount = "";
+        expect(derive(`bot:onebot:user:${FRIEND_QQ}`).isOwner).toBe(false);
+        expect(derive("unknown").isOwner).toBe(false);
         expect(ownerSc.role).toBe("owner");
         expect(ownerSc.senderId).toBe(OWNER_QQ);
         // 客人 QQ 平台会话 → user（隔离，不提权）

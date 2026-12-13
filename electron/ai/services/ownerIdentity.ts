@@ -151,39 +151,33 @@ export function ownerScene(opts: { platform?: string; chatType?: string; senderN
 }
 
 /**
- * 从会话 id 在服务端派生场合身份（用于组网 relayed 消息）。
- * 与核心版 src/services/ownerIdentity.js 的 sceneFromSessionId 逐字对应。
- *
- * 信任模型：能 uplin 到主机的消息已通过配对码/长期凭据握手（未鉴权连接的
- * relay 帧被 hostServer 丢弃）= 主人授权的设备；叶子不单独配协议端，所以
- * 叶子上行就是主人在那台设备前打字。但仍只从可验证事实派生，绝不读帧里
- * 自报的 role/isOwner。
- *   · 本机会话（UUID / session_*）→ 主人 ownerScene
- *   · bot- 平台会话 → 从 sessionId 里的账号对比规范主人键：主人私聊=owner，其余=user
+ * 配对只确认设备。去掉组网前缀后，仅本机会话直接取得主人权限。
+ * 桥接和内置协议私聊须唯一匹配当前适配器绑定，群聊和未知会话均无主人权限。
+ * 忽略转发帧自报的角色及历史联系人角色。
  */
-export function sceneFromSessionId(sessionId: string, platform = "net"): Record<string, unknown> {
-    const sid = String(sessionId || "").trim();
-    const ownerKey = getOwnerKey();
+export function sceneFromSessionId(sessionId: string, platform = "net", bindings: ReadonlyArray<{id:string; type:string; ownerAccount?:string | null}> = []): Record<string, unknown> {
+    const sid = String(sessionId || "").trim().replace(/^(?:net:[^:]+:)+/, "");
+    if (isOwnerLocalSession(sid)) return ownerScene({ platform, chatType: "local" });
 
-    if (sid.startsWith("bot-")) {
-        let counterpart = "";
-        const userM = /(?:^|:)user:([^:]+)/.exec(sid);
-        if (userM) counterpart = userM[1];
-        else counterpart = sid.split(":").pop() || "";
-        counterpart = String(counterpart || "").trim();
-        const isOwnerPerson = !!counterpart && counterpart === ownerKey;
-        const isGroup = /(?:^|[:-])(?:group|channel):/.test(sid);
-        return {
-            chatType: isGroup ? "group" : "private",
-            isGroup,
-            senderId: isOwnerPerson ? ownerKey : counterpart,
-            senderName: "",
-            isOwner: isOwnerPerson && !isGroup,
-            role: isOwnerPerson && !isGroup ? "owner" : "user",
-            trustedLocal: false,
-            platform,
-        };
-    }
-
-    return ownerScene({ platform, chatType: "local" });
+    // bot:<platform>:user:<id> 来自桥接，bot-<adapter>-private:<id> 来自内置适配器。
+    const bridge = /^bot:([^:]+):user:([^:]+)$/.exec(sid);
+    const direct = /^bot-(.+)-(?:private|dm):(?:[^:]+:user:|[^:]+:)?([^:]+)$/.exec(sid);
+    const group = /^bot(?:-|:).+?[:-](?:group|channel):([^:]+)(?::(?:user:)?([^:]+))?$/.exec(sid);
+    const senderId = group ? group[2] || "" : bridge?.[2] || direct?.[2] || "";
+    const candidates = bindings.filter(a => bridge
+        ? a.type === bridge[1] || a.id === bridge[1]
+        : direct && a.id === direct[1]);
+    const isOwner = !group && !!senderId && candidates.length === 1
+        && String(candidates[0].ownerAccount || "").trim() === senderId;
+    return {
+        chatType: group ? "group" : "private",
+        isGroup: !!group,
+        groupId: group?.[1] || "",
+        senderId,
+        senderName: "",
+        isOwner,
+        role: isOwner ? "owner" : "user",
+        trustedLocal: false,
+        platform,
+    };
 }

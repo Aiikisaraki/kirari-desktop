@@ -21,6 +21,10 @@ import type { MemoryRow, PersonRow } from "../db/storage";
 
 // ── subject 构造 ──────────────────────────────────────────────────────
 /** 某个人自己的记忆池。 */
+const OWNER_POOL = "owner::local";
+function ownerPrivate(id: Identity) {
+    return id.role === "owner" && !id.isGroup && !!id.counterpartId && id.counterpartId !== "unknown";
+}
 export const PERSON = (key: number | string) => `person::${key}`;
 /**
  * 她自己的长期事实池（关于她本身、她的设定）。
@@ -94,7 +98,7 @@ export function rehomeSelfSubject(
 export type MemoryCtx = {
     sessionId?: string;
     uid?: number | string;
-    /** 管理权限角色：owner / admin / user。只影响能改什么设置，不影响记得谁。 */
+    /** 当前入口确认的角色。主人私聊使用独立记忆池。 */
     role?: string | null;
     /** 对话者标识（QQ 号等）；缺省从 sessionId 推导 */
     counterpartId?: string;
@@ -176,7 +180,8 @@ export function resolveSubjects(ctx: MemoryCtx = {}, identity?: Identity): strin
     const subs: string[] = [];
     subs.push(SELF(id.uid));
     if (id.isGroup) subs.push(SCENE(id.sceneScope));
-    if (id.counterpartId && id.counterpartId !== "unknown") subs.push(PERSON(id.counterpartId));
+    if (ownerPrivate(id)) subs.push(OWNER_POOL);
+    else if (id.counterpartId && id.counterpartId !== "unknown") subs.push(PERSON(id.counterpartId));
     subs.push(GLOBAL);
     return [...new Set(subs)];
 }
@@ -191,6 +196,7 @@ export function isMemoryVisible(mem: MemoryRow, identity: Identity): boolean {
     const subject = String(mem.subject || "");
     const vis = String(mem.visibility || "private");
     const cp = identity.counterpartId;
+    if (subject === OWNER_POOL && !ownerPrivate(identity)) return false;
 
     // (0) 身份不明 → 一律不可读。
     //     判据缺口曾在这里：下面第 (1) 条比的是 `slice(8) !== cp`，
@@ -219,6 +225,7 @@ export function isMemoryVisible(mem: MemoryRow, identity: Identity): boolean {
         if (about && about !== cp) return false;
         if (!about) {
             const own =
+                subject === OWNER_POOL ||
                 (subject.startsWith("person::") && subject.slice("person::".length) === cp) ||
                 (subject.startsWith("self::") && identity.role === "owner");
             if (!own) return false;
@@ -268,7 +275,7 @@ function scoreMemory(mem: MemoryRow, queryTokens: Set<string>, ctxSubjects: stri
 /** 按池分组的中文标签。 */
 function groupLabel(subject: string): string {
     if (subject.startsWith("self::")) return "关于你自己和这段关系";
-    if (subject.startsWith("person::")) return "关于此刻跟你说话的人";
+    if (subject === OWNER_POOL || subject.startsWith("person::")) return "关于此刻跟你说话的人";
     if (subject.startsWith("scene::")) return "这个场合里大家的事";
     return "你记得的常识与约定";
 }
@@ -724,6 +731,7 @@ export async function buildMemoryBlock(
     //   · 跨池检索来的行 → **允许进入**，但必须带明确的披露档位
     //   · secret 硬红线 → 跨池一律不进入；群聊里也不跨池（场合闸门优先）
     const usable = (rows as Tagged[]).filter((m) => {
+        if (m.subject === OWNER_POOL) return isMemoryVisible(m, identity);
         const crossed = m._aboutMe || m._viaLink || m._askedAbout;
         if (crossed) {
             if (String(m.visibility || "private") === "secret") return false;
@@ -920,6 +928,8 @@ export async function remember(
     }
 
     // 内容归属：显式 aboutPerson 优先；否则一对一里默认就是关于对方
+    if (subject === OWNER_POOL && !ownerPrivate(identity)) return { ok: false, reason: "owner_only" };
+    const pool = () => (ownerPrivate(identity) && subject === PERSON(cp) ? OWNER_POOL : subject);
     const aboutPerson =
         input.aboutPerson != null
             ? String(input.aboutPerson)
@@ -938,14 +948,14 @@ export async function remember(
 
     // 去重
     try {
-        const exist = await db.findMemoryByContent(subject, content);
+        const exist = await db.findMemoryByContent(pool(), content);
         if (exist) {
             if (input.importance && Number(input.importance) > (exist.importance || 3)) {
                 await db.updateMemory(exist.id, { importance: Number(input.importance) });
             }
             return { ok: true, id: exist.id, duplicate: true };
         }
-        const before = await db.listMemories([subject], { limit: 200 });
+        const before = await db.listMemories([pool()], { limit: 200 });
         const norm = normalizeForDedupe(content);
         for (const row of before || []) {
             if (normalizeForDedupe(row.content) === norm) return { ok: true, id: row.id, duplicate: true };
@@ -1001,13 +1011,14 @@ export async function remember(
         }
     }
 
+    const personal = pool() === OWNER_POOL;
     const id = await db.addMemory({
-        subject,
+        subject: personal ? OWNER_POOL : subject,
         kind: ["fact", "preference", "event", "rule"].includes(String(input.kind)) ? String(input.kind) : "fact",
         content,
         visibility,
         originSession: identity.sessionId || null,
-        aboutPerson,
+        aboutPerson: personal && aboutPerson === cp ? null : aboutPerson,
         source: ["self", "told", "observed"].includes(String(input.source)) ? String(input.source) : "told",
         importance: Number(input.importance) || 3,
         epistemic: epi.epistemic,

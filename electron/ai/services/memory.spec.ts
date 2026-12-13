@@ -238,3 +238,19 @@ describe("memory（长期记忆）", () => {
         });
     });
 });
+
+it("换绑后主人记忆跟随主人，旧账号、群聊及被提及联系人不能读取", async () => {
+    const old = { sessionId: "bot-a-private:old", counterpartId: "old", role: "owner" };
+    const next = { ...old, sessionId: "bot-a-private:new", counterpartId: "new" };
+    const item = { content: "主人偏爱松木香气", visibility: "secret" };
+    const first = await memory.remember(item, old);
+    expect(first.id).toBeTruthy();
+    expect((await memory.remember(item, next)).duplicate).toBe(true);
+    expect((await memory.list(next)).some(m => m.id === first.id)).toBe(true);
+    await memory.remember({ content: "私人松木计划", aboutPerson: "old", visibility: "private" }, next);
+    for (const ctx of [{ ...old, role: "user" }, { ...next, isGroup: true }]) {
+        expect((await memory.list(ctx)).some(m => m.id === first.id)).toBe(false);
+        expect((await memory.buildMemoryBlock(ctx, "松木")).block).not.toContain("松木");
+        expect((await memory.remember({ subject: "owner::local", content: "松木" }, ctx)).ok).toBe(false);
+    }
+});

@@ -29,7 +29,7 @@ import * as dailyBriefingService from "./ai/services/dailyBriefingService";
 import { AdapterManager, getAdapter } from "./adapter/adapter-manager";
 import type { AdapterConfig, AdapterStatus, BotIncoming } from "./adapter/types";
 import { initEngine, shutdownEngine, chat as engineChat, ensureContext } from "./ai/engine";
-import { NetManager } from "kirari-net";
+import { NetManager, SYNC_FIELDS } from "kirari-net";
 import type { HostExecutor, RelayBackfill } from "kirari-net";
 import { setupNetIpc } from "./net/ipc";
 import { getRecentMessages, saveMessage as saveChatMessage, LOCAL_UID } from "./ai/db/storage";
@@ -2632,6 +2632,20 @@ app.whenReady().then(async () => {
   // 密钥不用在这里配 —— 两端都不预置密钥：
   //   本机当主机时自己签一把，当叶子时凭一张邀请码在配对那一刻领（enroll）。
   //   来源与安全性见 kirari-net 的 secure.ts / enroll.ts。
+  // 写盘会同步触发配置监听，禁止将中心下发内容再次上报。
+  let applyingRemote = false;
+  const applyRemote = (patch: Partial<Record<typeof SYNC_FIELDS[number], string>>) => {
+    const current = readModelConfigFile();
+    const changed: Record<string, string> = {};
+    for (const key of SYNC_FIELDS) {
+      const value = patch[key];
+      if (typeof value === "string" && value !== (current[key] ?? "")) changed[key] = value;
+    }
+    if (!Object.keys(changed).length) return;
+    applyingRemote = true;
+    try { writeModelConfigFile(changed); }
+    finally { applyingRemote = false; }
+  };
   netManager = new NetManager(path.dirname(HOME_PATHS.netState), {
     onSnapshot: (snap) => {
       for (const win of [petWindow, chatWindow, settingsWindow]) {
@@ -2663,10 +2677,11 @@ app.whenReady().then(async () => {
       const svc = chatSessionService;
       if (svc) svc.applyRelayResult(frame);
     },
+    readSyncConfig: () => readModelConfigFile(),
     onConfigChanged: (patch) => {
       // 白名单内的配置改动落到本机：写盘 → 自动触发 onModelConfigChanged → 界面同步
       try {
-        writeModelConfigFile(patch as Record<string, string>);
+        applyRemote(patch);
         console.log(`[net] 已应用组网同步的配置：${Object.keys(patch).join("、")}`);
       } catch (e) {
         console.warn("[net] 应用同步配置失败:", (e as Error)?.message || e);
@@ -2674,7 +2689,7 @@ app.whenReady().then(async () => {
     },
     onConfigPush: (frame) => {
       try {
-        writeModelConfigFile(frame.patch as Record<string, string>);
+        applyRemote(frame.patch);
         console.log(`[net] 收到主机下发的配置：${Object.keys(frame.patch).join("、")}`);
       } catch (e) {
         console.warn("[net] 写入主机下发配置失败:", (e as Error)?.message || e);
@@ -2858,6 +2873,7 @@ app.whenReady().then(async () => {
     }
 
     const cfg = readModelConfigFile();
+    const relayScene = sceneFromSessionId(sessionId, "net", adapterManager?.list() ?? []);
     const result = await engineChat({
       settings: {
         model: cfg.model || "",
@@ -2879,10 +2895,10 @@ app.whenReady().then(async () => {
       // 叶子都是主人设备（配对凭据已鉴权），本机会话 → 主人 owner，主机侧能读到
       // 主人自己的记忆/任务；平台会话按账号对比规范主人键定 owner/user。
       // 以前不传 scene → relayed 消息在主机被当成 user。
-      scene: sceneFromSessionId(sessionId),
+      scene: relayScene,
       // 叶子自带的私人知识库检索结果：它存在叶子本地，主机没有别的途径拿到，
       // 必须当最高优先级参考注入（否则叶子的知识库在组网下等于白配）。
-      kbContext: kbContext && kbContext.length > 0 ? kbContext : null,
+      kbContext: relayScene.isOwner && kbContext && kbContext.length > 0 ? kbContext : null,
       // 流式：叶子请求了 stream 时，组网层会传 onDelta 进来 —— 转给内核逐字回调，
       // 增量由组网层单播回叶子。没请求流式时是 undefined，行为不变。
       onDelta: typeof onDelta === "function" ? onDelta : null,
@@ -2911,7 +2927,7 @@ app.whenReady().then(async () => {
   // 本机配置被用户改动：组网开启时交给 NetManager 决定是否传播。
   // 主机 → 按白名单广播；叶子 → 无条件上报由主机裁决。
   onModelConfigChanged((patch) => {
-    netManager?.notifyLocalConfigChanged(patch as Record<string, string>);
+    if (!applyingRemote) netManager?.notifyLocalConfigChanged(patch as Record<string, string>);
   });
 
   // 注册 pet:// 协议：打包后 loadFile 无 HTTP 服务器，

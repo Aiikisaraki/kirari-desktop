@@ -51,6 +51,7 @@ jobs:
         with:
           repository: Aiikisaraki/kirari-net
           path: kirari-net
+          ref: v0.3.0
 
       - name: Checkout frontend (kirari-desktop)
         uses: actions/checkout@v4

@@ -295,28 +295,21 @@ export class AdapterManager {
     //    也不能并进桌宠主对话——否则群聊内容会混进私聊历史，反向也会把私聊内容带到群里
     //    （2026-11-19 用户报的隐私问题）。与核心版 botManager 的 isOwner 判定同语义。
     //
-    // 注意区分两件事：
-    //   sessionId/scope —— 这段对话记在哪儿（群聊必须独立，见上）。
-    //   role            —— 这个人在管理权限上的级别（owner/admin/user），
-    //                      由 people 档案决定，与"她记得谁"无关。
-    // 每个说话的人都有自己的档案和记忆池，主人只是权限最高的那一位，不是唯一被记住的那位。
-    const isOwnerAccount = adapter.ownerAccount != null && msg.senderId === adapter.ownerAccount && !msg.isGroup;
-    let role = "user";
+    // 联系人档案只用于社交记录，会话权限由适配器绑定和场合决定。
+    const sender = String(msg.senderId ?? "").trim();
+    const owner = String(adapter.ownerAccount ?? "").trim();
+    const isOwner = !msg.isGroup && !!sender && sender === owner;
+    const role = isOwner ? "owner" : "user";
     try {
-      const person = await memory.touchPerson({
+      await memory.touchPerson({
         personKey: msg.senderId,
         displayName: msg.senderName || null,
         platform: adapter.id,
-        // 配置里的 owner 账号首次出现时授予 owner；其余保持已有角色
-        role: isOwnerAccount ? "owner" : undefined,
+        role: isOwner ? "owner" : undefined,
       });
-      role = person?.role || (isOwnerAccount ? "owner" : "user");
     } catch (e: any) {
       console.warn("[adapter] 人物档案更新失败（已忽略）:", e?.message || e);
-      role = isOwnerAccount ? "owner" : "user";
     }
-    // 拥有者私聊才并入主对话；拥有者在群里不并（见上）。
-    const isOwner = isOwnerAccount && role === "owner" ? true : isOwnerAccount;
     const scope = isOwner ? null : `${adapter.id}::${msg.senderId}`;
     // 客人会话前缀必须是 bot-（不是 bot:）—— 两端 FOREIGN_SESSION_PREFIXES 都按
     // "bot-" 排除；用冒号会被 ensureLocalSessionId 当成本机会话并进主对话（群聊泄漏）。
