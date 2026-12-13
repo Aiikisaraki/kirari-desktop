@@ -142,8 +142,8 @@ export class ExtensionHost {
 
     async dispose(): Promise<void> {
         this.disposed = true;
-        await Promise.allSettled([...this.runtimes.values()].map((rt) => rt.dispose()));
-        this.runtimes.clear();
+        // 与单包停用一致，先注销服务，再关闭其进程。
+        await Promise.allSettled([...this.runtimes.keys()].map((id) => this.stopPack(id)));
     }
 }
 

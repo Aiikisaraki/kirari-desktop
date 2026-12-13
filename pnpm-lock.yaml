@@ -42,8 +42,8 @@ importers:
         specifier: ^0.18.1
         version: 0.18.10
       kirari-agent:
-        specifier: https://codeload.github.com/Aiikisaraki/kirari-agent/tar.gz/refs/tags/v0.5.0
-        version: https://codeload.github.com/Aiikisaraki/kirari-agent/tar.gz/refs/tags/v0.5.0
+        specifier: https://codeload.github.com/Aiikisaraki/kirari-agent/tar.gz/refs/tags/v0.6.0
+        version: https://codeload.github.com/Aiikisaraki/kirari-agent/tar.gz/refs/tags/v0.6.0
       kirari-net:
         specifier: file:../kirari-net
         version: file:../kirari-net
@@ -1156,8 +1156,8 @@ packages:
   keyv@4.5.4:
     resolution: {integrity: sha512-oxVHkHR/EJf2CNXnWxRLW6mg7JyCCUcG0DtEGmL2ctUo1PNTin1PUil+r/+4r5MpVgC/fn1kjsx7mjSujKqIpw==}
 
-  kirari-agent@https://codeload.github.com/Aiikisaraki/kirari-agent/tar.gz/refs/tags/v0.5.0:
-    resolution: {integrity: sha512-fmslOf904wVFyeQ0Wr+h2ZbHNSPCau40cslGI/xh9z1V/U3ZapJFSJ6Z21v3KVtnm6qopCJ6O3gYlEhGdaQP7A==, tarball: https://codeload.github.com/Aiikisaraki/kirari-agent/tar.gz/refs/tags/v0.5.0}
+  kirari-agent@https://codeload.github.com/Aiikisaraki/kirari-agent/tar.gz/refs/tags/v0.6.0:
+    resolution: {integrity: sha512-BiNBbrZ6iD/wMq3+9PjbrQbdzyAupcMMGf8W3IhgGwQiY+E8gldwM2eAjINvrHkoXphpKlPWTn0/hggWxKONug==, tarball: https://codeload.github.com/Aiikisaraki/kirari-agent/tar.gz/refs/tags/v0.6.0}
     version: 0.5.0
 
   kirari-net@file:../kirari-net:
@@ -3179,7 +3179,7 @@ snapshots:
     dependencies:
       json-buffer: 3.0.1
 
-  kirari-agent@https://codeload.github.com/Aiikisaraki/kirari-agent/tar.gz/refs/tags/v0.5.0: {}
+  kirari-agent@https://codeload.github.com/Aiikisaraki/kirari-agent/tar.gz/refs/tags/v0.6.0: {}
 
   kirari-net@file:../kirari-net:
     dependencies:
