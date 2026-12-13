@@ -106,7 +106,7 @@ describe("端到端：写库 → 摘要捞得出", () => {
 describe("日期标注：能回答「今天刷了什么」（2026-12-02 报障）", () => {
     it("今天/昨天分别标注", () => {
         const db = storage.getDb();
-        const now = new Date('2026-12-02T12:00:00+08:00').getTime();
+        const now = new Date(2026, 11, 2, 12).getTime();
         const utc = (ms: number) => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
         const ins = (title: string, ms: number) =>
             db.prepare(
