@@ -109,3 +109,25 @@ describe("阶段 D · SKILL.md 渐进披露", () => {
         expect(miss.content).toContain("可用技能");
     });
 });
+
+it("主人从叶子查询节点时由中心分页回答，联系人和群聊无法读取", async () => {
+    const routing = await import("../services/toolRouting");
+    const toolNames = Array.from({ length: 31 }, (_, i) => ({
+        name: "demo" + String(i).padStart(2, "0"), source: "skill" as const, owner: "demo",
+    }));
+    const node = { deviceId: "leaf", name: "studio", online: true,
+        caps: { deviceId: "leaf", mcpServers: [], skills: ["demo"], toolNames } };
+    routing.setToolRoutingNet({ members: () => [node, { ...node, deviceId: "other", online: false }] });
+    try {
+        const read = async (target: string, ctx = {}, page = 1) => (await caps.dispatch("test", "self_read",
+            { topic: "nodes", node: target, page }, { isOwner: true, sourceDeviceId: "leaf", ...ctx })).content;
+        expect(await read("leaf", {}, 2)).toContain("demo30");
+        expect(await read("studio")).toContain("重复");
+        expect(await read("other")).not.toContain("demo00");
+        expect(await read("leaf", { isGroup: true })).not.toContain("studio");
+        expect(await read("leaf", { isOwner: false })).not.toContain("studio");
+        expect(await read("@local")).toContain("self_read");
+    } finally {
+        routing.setToolRoutingNet(null);
+    }
+});

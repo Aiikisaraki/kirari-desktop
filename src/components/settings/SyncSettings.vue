@@ -35,7 +35,7 @@ type NetSnapshot = {
         usedBy: string | null;
         revoked: boolean;
     }[];
-    members: { deviceId: string; name: string; online: boolean; since: number }[];
+    members: { deviceId: string; name: string; online: boolean; since: number; runtime?: { product: "core" | "desktop"; version: string } }[];
     leafStatus?: string;
     pendingBackfill?: number;
     relay?: { running: number; queued: number; maxConcurrent: number; maxQueue: number } | null;
@@ -306,6 +306,7 @@ const memberRows = computed(() => {
 type DeviceCaps = {
     deviceId: string;
     name: string;
+    environment?: "display-layout"[];
     mcpServers: string[];
     skills: string[];
     toolNames: { name: string; source: "mcp" | "skill"; owner: string }[];
@@ -331,8 +332,9 @@ function capsSummary(deviceId: string): string {
     const parts: string[] = [];
     if (c.mcpServers?.length) parts.push(`MCP ${c.mcpServers.length} 个`);
     if (c.skills?.length) parts.push(`技能 ${c.skills.length} 个`);
-    if (!parts.length) return "";
-    return `可以远程调用：${parts.join("、")}`;
+    const tools = parts.length ? `可远程调用：${parts.join("、")}` : "";
+    const sensing = c.environment?.includes("display-layout") ? "可感知显示器布局" : "";
+    return [tools, sensing].filter(Boolean).join(" · ");
 }
 
 let offState: ((s: NetSnapshot) => void) | null = null;
@@ -394,7 +396,7 @@ onUnmounted(() => {
 
                 <div class="sk-row"><div class="sk-row__main"><div><h3 class="sk-row__title">已接入的设备</h3><p class="sk-row__desc">移除后那台设备就再也连不上了。</p></div></div></div>
                 <p v-if="!memberRows.length" class="sk-empty">还没有设备接入。</p>
-                <div v-else class="sk-items"><article v-for="m in memberRows" :key="m.deviceId" class="sk-item"><div class="sk-item__main"><div class="sk-item__title">{{ m.name }}<span class="sk-badge" :class="m.online ? 'sk-badge--ok' : 'sk-badge--warn'">{{ m.online ? "在线" : "离线" }}</span></div><p v-if="capsSummary(m.deviceId)" class="sk-item__meta">{{ capsSummary(m.deviceId) }}</p></div><div class="sk-item__ops"><button v-if="!m.isSelf" type="button" class="sk-btn sk-btn--ghost sk-btn--sm sk-btn--danger" @click="removeDevice(m.deviceId, m.name)">移除</button></div></article></div>
+                <div v-else class="sk-items"><article v-for="m in memberRows" :key="m.deviceId" class="sk-item"><div class="sk-item__main"><div class="sk-item__title">{{ m.name }}<span class="sk-badge" :class="m.online ? 'sk-badge--ok' : 'sk-badge--warn'">{{ m.online ? "在线" : "离线" }}</span></div><p v-if="'runtime' in m && m.runtime" class="sk-item__meta">{{ m.runtime.product === "core" ? "Core" : "桌宠版" }} {{ m.runtime.version }}</p><p v-if="capsSummary(m.deviceId)" class="sk-item__meta">{{ capsSummary(m.deviceId) }}</p></div><div class="sk-item__ops"><button v-if="!m.isSelf" type="button" class="sk-btn sk-btn--ghost sk-btn--sm sk-btn--danger" @click="removeDevice(m.deviceId, m.name)">移除</button></div></article></div>
 
                 <!-- 出口忙不忙 -->
                 <p v-if="snap?.relay && (snap.relay.running > 0 || snap.relay.queued > 0)" class="sk-hint">

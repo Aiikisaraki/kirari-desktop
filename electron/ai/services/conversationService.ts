@@ -470,8 +470,9 @@ export async function getReply(options: GetReplyOptions): Promise<ReplyResult> {
         // 默认在哪台执行由 services/toolRouting 在服务端判定（不靠模型自觉），
         // 这段只是让「点名某个叶子」对模型可见可用。单机安装不注入。
         try {
-            const devices = toolRouting.listDevices();
-            const fromLeaf = sourceDeviceId ? String(sourceDeviceId) : "";
+            const ownerView = scene?.isOwner === true && !scene.isGroup && !["group", "channel"].includes(String(scene.chatType).toLowerCase());
+            const devices = ownerView ? toolRouting.listDevices() : [];
+            const fromLeaf = ownerView && sourceDeviceId ? String(sourceDeviceId) : "";
             const selfDeviceName = fromLeaf
                 ? devices.find((d) => d.deviceId === fromLeaf)?.name || ""
                 : "";

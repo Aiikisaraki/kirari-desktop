@@ -28,7 +28,7 @@ import { getOwnerKey, samePerson, sceneFromSessionId } from "./ai/services/owner
 import * as dailyBriefingService from "./ai/services/dailyBriefingService";
 import { AdapterManager, getAdapter } from "./adapter/adapter-manager";
 import type { AdapterConfig, AdapterStatus, BotIncoming } from "./adapter/types";
-import { initEngine, shutdownEngine, chat as engineChat, ensureContext } from "./ai/engine";
+import { registerFrontendTools, initEngine, shutdownEngine, chat as engineChat, ensureContext } from "./ai/engine";
 import { NetManager, SYNC_FIELDS } from "kirari-net";
 import type { HostExecutor, RelayBackfill } from "kirari-net";
 import { setupNetIpc } from "./net/ipc";
@@ -2647,6 +2647,7 @@ app.whenReady().then(async () => {
     finally { applyingRemote = false; }
   };
   netManager = new NetManager(path.dirname(HOME_PATHS.netState), {
+    runtime: { product: "desktop", version: app.getVersion() },
     onSnapshot: (snap) => {
       for (const win of [petWindow, chatWindow, settingsWindow]) {
         if (win && !win.isDestroyed()) win.webContents.send("net:state", snap);
@@ -2732,6 +2733,8 @@ app.whenReady().then(async () => {
           deviceId: String(m.deviceId || ""),
           name: String(m.name || m.deviceId || ""),
           online: !!m.online,
+          runtime: m.runtime,
+          caps: m.online ? netManager?.toolCapsOf(m.deviceId) : null,
         }));
       } catch {
         return [];
@@ -2776,6 +2779,10 @@ app.whenReady().then(async () => {
       return;
     }
     try {
+      if (name.startsWith("frontend__") && !frontendTools.collectToolCapabilities().some(t => t.name === name)) {
+        reply({ ok: false, error: "该工具已停用或移除" });
+        return;
+      }
       // 走本地路径：刻意不带 sourceDeviceId / @device: 前缀，
       // 否则 dispatch 里的路由又会想把它转发出去（无限接力）。
       const dispatched = await aiCapabilities.dispatch("net:remote", name, frame.args || {}, {
@@ -2801,21 +2808,12 @@ app.whenReady().then(async () => {
   function reportLocalToolCaps(): boolean {
     if (!netManager) return false;
     try {
-      const servers = frontendTools.getMcpServers() || [];
-      const skills = loadJsonFile<frontendTools.SkillConfig[]>(skillsConfigPath(), DEFAULT_SKILLS);
-      // 本机注册表里已有的工具名（含 MCP 与 skill__ 前缀），最准
-      const toolNames = aiCapabilities
-        .listTools("local::net-caps")
-        .map((t: any) => (t && t.function && typeof t.function.name === "string" ? t.function.name : ""))
-        .filter(Boolean)
-        .map((nm: string) => ({
-          name: nm,
-          source: (nm.startsWith("skill__") ? "skill" : "mcp") as "mcp" | "skill",
-          owner: nm.split("__")[0],
-        }));
+      const toolNames = frontendTools.collectToolCapabilities()
+        .filter(tool => aiCapabilities.has("net:remote", tool.name));
       return netManager.reportToolCaps({
-        mcpServers: servers.map((s) => String(s.id || "")).filter(Boolean),
-        skills: (Array.isArray(skills) ? skills : []).map((s) => String(s.id || "")).filter(Boolean),
+        environment: screen.getAllDisplays().length ? ["display-layout"] : [],
+        mcpServers: [...new Set(toolNames.filter(t => t.source === "mcp").map(t => t.owner))],
+        skills: [...new Set(toolNames.filter(t => t.source === "skill").map(t => t.owner))],
         toolNames,
       });
     } catch (e) {
@@ -2988,6 +2986,14 @@ app.whenReady().then(async () => {
   });
 
   // 加载前端托管的 MCP server 与 skill 配置，供内核在生成时调用。
+  frontendTools.onToolsChanged(() => {
+    try {
+      registerFrontendTools(frontendTools.collectToolSchemas(), frontendTools.executeTool);
+      if (netManager?.snapshot().leafStatus === "connected") reportLocalToolCaps();
+    } catch (error) {
+      console.warn("[net] 工具清单刷新失败", error);
+    }
+  });
   initFrontendTools();
 
   // 一次性迁移：旧 config.json 里的 models[] → 独立 models.json（WorkBuddy 同构）。

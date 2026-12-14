@@ -1,3 +1,4 @@
+import * as toolRouting from "./toolRouting";
 // electron/ai/services/selfOps.ts
 // Kirari 的自我认知 / 自我排查 / 受控自我修补引擎（桌宠版）。
 // 与核心版 src/services/selfOps.js 对称：一个通用读 self_read + 一个受控写 self_update
@@ -14,9 +15,12 @@ import * as policy from "./selfOpsPolicy";
 import * as memory from "./memory";
 import { homePath } from "../../kirari-home";
 
-export const TOPICS = ["readme", "capabilities", "settings", "models", "tasks", "reminders", "thinking", "diagnose", "logs", "audit"] as const;
+export const TOPICS = ["readme", "nodes", "capabilities", "settings", "models", "tasks", "reminders", "thinking", "diagnose", "logs", "audit"] as const;
 
 export interface SelfCtx {
+    node?: unknown;
+    page?: unknown;
+    isGroup?: boolean;
     sessionId?: string;
     uid?: number;
     capScope?: string;
@@ -266,6 +270,50 @@ function groupGate(topic: string, ctx: SelfCtx): string | null {
     return `现在是在群里，${topic} 这类私下的东西不方便当众说。要聊这个我们私聊。`;
 }
 
+function inspectNodes(ctx: SelfCtx) {
+    if (roleOf(ctx) !== "owner" || ctx.isGroup || ctx.isOwner === false ||
+        (ctx.isOwner !== true && ctx.trustedLocal !== true)) {
+        return "仅限已确认的主人私聊查询设备。";
+    }
+    const page = Number(ctx.page ?? 1);
+    if (!Number.isSafeInteger(page) || page < 1) return "页码应为正整数。";
+    const render = (title: string, rows: string[]) => {
+        const pages = Math.max(1, Math.ceil(rows.length / 30));
+        if (page > pages) return "页码越界，共 " + pages + " 页。";
+        return [title + "（共 " + rows.length + " 项，第 " + page + "/" + pages + " 页）",
+            ...rows.slice((page - 1) * 30, page * 30)].join("\n");
+    };
+    const query = String(ctx.node ?? "").trim();
+    if (query === "@local") {
+        const tools = capabilities.listTools(ctx.capScope || "local::anon");
+        return render("本机桌宠版已注册工具", tools.map((tool: any) => tool.function.name).sort());
+    }
+    const devices = toolRouting.listDevices();
+    const summary = (device: toolRouting.DeviceRef) => {
+        const name = JSON.stringify(String(device.name).slice(0, 64));
+        const label = name + " [" + device.deviceId + "] ";
+        if (!device.online) return label + "离线，当前无法远程调用";
+        const runtime = device.runtime;
+        const version = runtime ? (runtime.product === "desktop" ? "桌宠版 " : "Core ") + runtime.version : "版本未知";
+        const caps = device.caps;
+        const status = label + "在线 " + version;
+        if (!caps) return status + "，能力尚未上报";
+        const count = Array.isArray(caps.toolNames) ? "已上报工具 " + caps.toolNames.length + " 个" : "工具明细未知";
+        const environment = !Array.isArray(caps.environment) ? "感知能力未知" :
+            caps.environment.includes("display-layout") ? "支持显示器布局检测" : "未列出感知能力";
+        return [status, count, environment].join("，");
+    };
+    if (!query) return render("中心可见的叶子设备", devices.map(summary));
+    const matches = devices.filter(d => d.deviceId === query || d.name === query);
+    if (!matches.length) return "找不到该设备，请先查询 nodes 列表。";
+    if (matches.length > 1) return "设备名重复，请用设备 ID 查询。";
+    const device = matches[0];
+    const tools = device.caps?.toolNames;
+    if (!device.online || !Array.isArray(tools)) return summary(device);
+    const names = tools.map(t => JSON.stringify(String(t?.name ?? "").slice(0, 128))).sort();
+    return render(summary(device), names);
+}
+
 export function read(topic: unknown, ctx: SelfCtx = {}): string {
     const t = String(topic || "readme").toLowerCase();
     const sid = ctx.sessionId;
@@ -288,6 +336,7 @@ export function read(topic: unknown, ctx: SelfCtx = {}): string {
                 "- 可写字段与校验规则见 self_update 的说明；凭证（key/apiKey/endpoint/token）只读，绝不读出明文也不给改。",
             ].join("\n");
 
+        case "nodes": return inspectNodes(ctx);
         case "capabilities": {
             const list = capabilities.listTools(ctx.capScope || "local::anon");
             return list.map((tool: any) => {

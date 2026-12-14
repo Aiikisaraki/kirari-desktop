@@ -16,7 +16,13 @@
 /** 工具名里内嵌设备点名的结构化前缀。 */
 const DEVICE_PREFIX_RE = /^\s*@device:([^\s:]+)\s*[:\s]\s*([\s\S]+)$/i;
 
-export type DeviceRef = { deviceId: string; name: string; online: boolean };
+export type DeviceRef = {
+    deviceId: string;
+    name: string;
+    online: boolean;
+    runtime?: { product: "core" | "desktop"; version: string };
+    caps?: ToolCaps | null;
+};
 
 export type RouteDecision = {
     target: "local" | "remote";
@@ -66,6 +72,7 @@ const DEVICE_ARG_KEYS = [
 const LOOSE_DEVICE_RE = /^\s*([^\s:：/／|@]{1,40})\s*[:：/／|@\s]\s*(\S[\s\S]*)$/u;
 
 export type ToolCaps = {
+    environment?: string[];
     deviceId: string;
     mcpServers: string[];
     skills: string[];

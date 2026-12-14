@@ -69,6 +69,7 @@ interface ResolvedTool {
   source: "mcp" | "skill";
   mcpServerId?: string;
   mcpToolName?: string;
+  skillId?: string;
   skillTool?: SkillToolDef;
 }
 
@@ -94,22 +95,31 @@ function toFrontendName(raw: string): string {
 
 // ───────────────────────── MCP ─────────────────────────
 
+let serverRevision = 0;
+let toolsChanged: (() => void) | undefined;
+
+export function onToolsChanged(listener: () => void): void {
+  toolsChanged = listener;
+}
+
 export function setMcpServers(list: McpServerConfig[]): void {
+  const revision = ++serverRevision;
   mcpServers.clear();
   mcpTools.clear();
   for (const cfg of list) {
     mcpServers.set(cfg.id, cfg);
     if (cfg.enabled) {
-      void refreshMcpServer(cfg); // 异步拉取工具，不阻塞
+      void refreshMcpServer(cfg, revision); // 异步拉取工具，不阻塞
     }
   }
+  toolsChanged?.();
 }
 
 export function getMcpServers(): McpServerConfig[] {
   return Array.from(mcpServers.values());
 }
 
-async function refreshMcpServer(cfg: McpServerConfig): Promise<void> {
+async function refreshMcpServer(cfg: McpServerConfig, revision: number): Promise<void> {
   try {
     if (cfg.transport === "http" && cfg.url) {
       const session = await ensureMcpSession(cfg.url);
@@ -119,6 +129,7 @@ async function refreshMcpServer(cfg: McpServerConfig): Promise<void> {
         description?: string;
         inputSchema?: unknown;
       }>;
+      if (revision !== serverRevision) return;
       for (const t of tools) {
         const fnName = toFrontendName(`mcp_${cfg.name}_${t.name}`);
         const resolved: ResolvedTool = {
@@ -139,6 +150,7 @@ async function refreshMcpServer(cfg: McpServerConfig): Promise<void> {
     } else if (cfg.transport === "stdio" && cfg.command) {
       // stdio 型：spawn 子进程并通过 stdio 做 JSON-RPC（简化：仅支持一次性 tools/list）。
       const listed = await callStdioMcp(cfg);
+      if (revision !== serverRevision) return;
       for (const t of listed) {
         const fnName = toFrontendName(`mcp_${cfg.name}_${t.name}`);
         mcpTools.set(fnName, {
@@ -156,6 +168,7 @@ async function refreshMcpServer(cfg: McpServerConfig): Promise<void> {
       }
       console.log(`[frontend-tools] MCP server(stdio) "${cfg.name}" 载入 ${listed.length} 个工具`);
     }
+    toolsChanged?.();
   } catch (e) {
     console.error(`[frontend-tools] 刷新 MCP server "${cfg.name}" 失败:`, e instanceof Error ? e.message : String(e));
   }
@@ -291,6 +304,7 @@ export function setSkills(list: SkillConfig[]): void {
         const fnName = toFrontendName(`skill_${s.name}_${t.name}`);
         skillTools.set(fnName, {
           source: "skill",
+          skillId: s.id,
           skillTool: t,
           schema: {
             function: {
@@ -303,6 +317,7 @@ export function setSkills(list: SkillConfig[]): void {
       }
     }
   }
+  toolsChanged?.();
 }
 
 export function getSkills(): SkillConfig[] {
@@ -339,6 +354,14 @@ export function collectToolSchemas(): Array<{ function: { name: string; descript
 }
 
 // 执行一个前端工具（被后端 tool_invoke 回调触发）。返回字符串结果。
+export function collectToolCapabilities() {
+  return [...mcpTools.values(), ...skillTools.values()].map(tool => ({
+    name: tool.schema.function.name,
+    source: tool.source,
+    owner: tool.mcpServerId ?? tool.skillId ?? "",
+  }));
+}
+
 export async function executeTool(frontendName: string, args: Record<string, unknown>): Promise<string> {
   const resolved = mcpTools.get(frontendName) || skillTools.get(frontendName);
   if (!resolved) {

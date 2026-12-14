@@ -227,6 +227,7 @@ export function setupNetIpc(getManager: () => NetManager | null): void {
                     deviceId: String(mem.deviceId || ""),
                     name: String(mem.name || mem.deviceId || ""),
                     online: !!mem.online,
+                    environment: caps?.environment,
                     mcpServers: caps ? caps.mcpServers || [] : [],
                     skills: caps ? caps.skills || [] : [],
                     toolNames: caps && Array.isArray(caps.toolNames) ? caps.toolNames : [],

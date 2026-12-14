@@ -188,7 +188,10 @@ export async function dispatch(
     try {
         // 把 args 也传进去：模型常常不用 @device: 前缀，而是把设备塞在参数里
         // （{"device": "书房"}）或直接挂在工具名前面（「书房 read_file」）。
-        route = toolRouting.decide(ctx, name, args);
+        // 节点查询由持有全网快照的中心处理，包括来自叶子的对话。
+        if (!(name === "self_read" && String(args?.topic).toLowerCase() === "nodes")) {
+            route = toolRouting.decide(ctx, name, args);
+        }
     } catch (e) {
         console.warn("[capabilities] 工具路由判定失败（按本地执行）:", (e as Error)?.message || e);
         route = null;
