@@ -60,6 +60,15 @@ describe("selfOps（自我运维）", () => {
         try { fs.rmSync(tmpDbDir, { recursive: true, force: true }); } catch { /* ignore */ }
     });
 
+    it("能力概览仅供已确认的主人私聊查询", async () => {
+        const result = await selfOps.readForTool("capabilities", OWNER);
+        expect(result).toContain("本机能力概览（桌宠版）");
+        expect(result).toContain("本机工具 ");
+        for (const ctx of [{ isOwner: false }, { role: "owner" }, { ...OWNER, isGroup: true }]) {
+            expect(await selfOps.readForTool("capabilities", ctx)).not.toContain("本机能力概览");
+        }
+    });
+
     it("TOPICS 覆盖各领域，readme 说明自我", () => {
         expect(selfOps.TOPICS).toContain("capabilities");
         expect(selfOps.TOPICS).toContain("diagnose");

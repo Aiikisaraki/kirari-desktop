@@ -1,3 +1,4 @@
+import { collectToolCapabilities } from "../frontend-tools";
 // electron/ai/engine.ts
 // 进程内 AI 引擎的门面（facade）：对外只暴露「初始化 / 换配置 / 发一句话」三个动作，
 // 内部串起数据库、模型上下文、前端托管工具、私有知识库、对话历史。
@@ -34,7 +35,9 @@ let cachedFingerprint = "";
 /** 前端托管工具（MCP / skill）的执行器 */
 let frontendExecutor: ((name: string, args: Record<string, unknown>) => Promise<unknown>) | null = null;
 
+let afterReply: ((session: string, ctx: AiContext) => void) | undefined;
 export type EngineInitOptions = {
+    afterReply?: typeof afterReply;
     /** 数据库文件路径。通常由主进程传 app.getPath('userData') 下的路径 */
     dbPath: string;
 };
@@ -43,6 +46,7 @@ export type EngineInitOptions = {
 export function initEngine(options: EngineInitOptions): void {
     if (initialized) return;
     db.initDatabase(options.dbPath);
+    afterReply = options.afterReply;
     initialized = true;
     console.log(`[engine] 已启动，数据文件：${db.getDbPath()}`);
 }
@@ -52,6 +56,7 @@ export function shutdownEngine(): void {
     cleanupAiContext(cachedContext);
     cachedContext = null;
     cachedFingerprint = "";
+    afterReply = undefined;
     db.closeDatabase();
     initialized = false;
 }
@@ -68,13 +73,17 @@ export function registerFrontendTools(
     frontendExecutor = executor;
     // 阶段 D：MCP/skill 工具是配置驱动的全局能力，注册进统一注册表（所有 scope 可见），
     // 走统一的超时 + 截断流水线。执行器由 (name,args) 包装成 (args) 形态。
+    const providers = new Map(collectToolCapabilities().map(tool => [
+        tool.name, { source: tool.source, providerId: tool.owner },
+    ]));
     const asGlobal = normalized.map((t) => ({
+        provider: providers.get(t.function.name),
         name: t.function.name,
         description: t.function.description,
         parameters: t.function.parameters as Record<string, unknown> | undefined,
         execute: (args: Record<string, unknown>) => executor(t.function.name, args),
     }));
-    capabilities.registerGlobal(asGlobal);
+    capabilities.replaceManagedTools(asGlobal);
     return normalized.length;
 }
 
@@ -270,6 +279,7 @@ export async function chat(options: ChatOptions): Promise<ReplyResult> {
                 images: i === 0 && Array.isArray(result.images) && result.images.length ? result.images : undefined,
             });
         }
+        if (presenceSession && bubbles.length) afterReply?.(sessionId, context);
         // 实时回复也带拆分结果（渲染层按气泡渲染）
         (result as { bubbles?: string[] }).bubbles = bubbles;
         // 在场感：她说的话也是她经历的一部分 —— 按回复内容做一次评价，把结果写回状态。

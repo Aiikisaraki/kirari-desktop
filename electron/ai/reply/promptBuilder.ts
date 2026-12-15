@@ -5,7 +5,7 @@
 // 由 kirari-core/src/services/reply/promptBuilder.js 迁入（原 CommonJS，改写为 TypeScript）。
 
 import type { StoredMessage } from "../types";
-import { buildPersonaBlock } from "./persona";
+import { buildPersonaBlock, normalizePersona } from "./persona";
 import { VOICE_RULES } from "./style";
 
 /**
@@ -94,11 +94,9 @@ export { splitSpeechBubbles };
  * 无论用户切换哪个模型、走哪条分支，人格锚点都保持不变，不会发生人格偏移。
  */
 export function buildBasePrompt(persona?: string | null): string {
-    // 分层顺序固定：身份层（人格 + 优先级声明）→ 声音层（倾向）→ 事实约束 → JSON 契约。
-    // 身份层排第一是为了让模型先建立「她是谁」，声音层紧跟其后给倾向；
-    // 结尾再补一次 buildPersonaEcho（在 conversationService 里追加），防止中间上千字的
-    // 准则与清单把人格稀释掉。
-    return buildPersonaBlock(persona) + "\n\n" + VOICE_RULES + "\n\n" + GROUNDING_RULES + "\n\n" + JSON_OUTPUT_CONTRACT;
+    const layers = [buildPersonaBlock(persona)];
+    if (!normalizePersona(persona)) layers.push(VOICE_RULES);
+    return [...layers, GROUNDING_RULES, JSON_OUTPUT_CONTRACT].join("\n\n");
 }
 
 /** 由人格基座派生的四条分支 system 提示。 */

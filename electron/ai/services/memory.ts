@@ -1054,6 +1054,32 @@ export async function forget(
 }
 
 /** 列记忆（当前场合可见）。 */
+export async function confirmPreference(content: string, rows: readonly { role: string; content: unknown }[], sessionId: string) {
+    if (typeof content !== "string" || !content.trim() || content.length > 120 || isSensitive(content) ||
+        !(await import("../memoryJudge")).preferenceLines(rows, isSensitive).includes(content)) {
+        throw new Error("请重新提取偏好");
+    }
+    const result = await remember({ content, kind: "preference", visibility: "private", source: "told" },
+        { sessionId, role: "owner", counterpartId: "_local", isGroup: false });
+    if (!result.ok) throw new Error("偏好保存失败");
+}
+
+export async function ownerProfile(change?: { id: number; original: string; content: string | null }) {
+    const store = db;
+    if (change !== undefined) {
+        const { id, original, content } = change;
+        if (!Number.isSafeInteger(id) || typeof original !== "string" ||
+            (content !== null && (typeof content !== "string" || !content.trim() || content.length > 2000))) {
+            throw new Error("画像内容无效");
+        }
+        const changed = await store.changeOwnerMemory(id, original, content?.trim() ?? null, !!content && isSensitive(content));
+        if (!changed) throw new Error("记忆已变化，请刷新后重试");
+    }
+    const rows = await store.listMemories([OWNER_POOL], { limit: 500 });
+    return rows.filter(row => row.subject === OWNER_POOL).map(({ id, kind, content, source, epistemic, visibility, updatedAt }) =>
+        ({ id, kind, content, source, epistemic, visibility, updatedAt }));
+}
+
 export async function list(ctx: MemoryCtx = {}, opts: { limit?: number } = {}): Promise<MemoryRow[]> {
     const identity = resolveIdentity(ctx);
     const subjects = resolveSubjects(identity, identity);

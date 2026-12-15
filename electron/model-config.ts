@@ -202,6 +202,10 @@ export type ModelListItem = {
  * 列出已保存的模型套 + 当前使用 id。
  * 懒迁移：列表为空但顶层已配好（老用户）→ 自动导成「默认」套并设为当前。
  */
+export function analysisProfile(id: number) {
+    return safeModels().find(item => item.id === id);
+}
+
 export function listModelProfiles(): { items: ModelListItem[]; activeId: number | null } {
     const cfg = readModelConfigFile();
     let models = safeModels();

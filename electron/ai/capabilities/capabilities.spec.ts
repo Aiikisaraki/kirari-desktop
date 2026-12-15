@@ -131,3 +131,185 @@ it("主人从叶子查询节点时由中心分页回答，联系人和群聊无�
         routing.setToolRoutingNet(null);
     }
 });
+
+it("体检保留坏扩展和技能配置问题，隐藏原始清单", async () => {
+    const { ExtensionHost } = await import("../../extensions/host");
+    const dir = path.join(tmpDir, "packs", "broken");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "manifest.json"), '{"private":"never-print"}');
+    const host = new ExtensionHost({ rootDir: path.dirname(dir), hostVersion: "1.4.0" });
+    for (const [folder, id, service] of [
+        ["one", "demo.one", "speech.tts"], ["two", "demo.two", "speech.tts"],
+        ["three", "demo.same", "unique.a"], ["four", "demo.same", "unique.b"],
+    ]) {
+        const pack = path.join(path.dirname(dir), folder);
+        fs.mkdirSync(pack, { recursive: true });
+        fs.writeFileSync(path.join(pack, "manifest.json"), JSON.stringify({
+            permissions: id === "demo.two" ? ["network", "filesystem:data"] : [],
+            id, name: id, version: "1.0.0", apiVersion: 1,
+            engine: { runtime: "sidecar", command: "demo.js", launch: "host-node", protocol: "jsonrpc-stdio@1" },
+            contributions: [{ type: "service", id: service }],
+        }));
+        fs.writeFileSync(path.join(pack, "demo.js"), `
+            require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+                const { id } = JSON.parse(line);
+                console.log(JSON.stringify({ jsonrpc: "2.0", id, result: {} }));
+            });
+        `);
+    }
+    const turns = [{ role: "user", content: "能发语音吗" }];
+    const now = Date.now();
+    const changes = host.changes;
+    changes.update("speech.tts", true, now - 90000);
+    expect(changes.hint([{ role: "user", content: "天气" }])).toBeUndefined();
+    const fault = changes.hint(turns);
+    expect(fault?.prompt.includes("异常")).toBe(true);
+    changes.update("speech.tts", false, now - 10000);
+    expect(fault?.consume()).toBe(false);
+    expect(changes.hint(turns)).toBeUndefined();
+    const recovery = changes.hint(turns, now + 65000);
+    expect(recovery?.prompt.includes("已就绪")).toBe(true);
+    expect(recovery?.consume()).toBe(true);
+    expect(changes.hint(turns, now + 65000)).toBeUndefined();
+    changes.update("speech.tts", true, now - 20000);
+    changes.update("speech.tts", false, now);
+    expect(changes.hint(turns, now + 65000)).toBeUndefined();
+    await host.startAll();
+    expect(host.startupIssues).toHaveLength(3);
+    expect(host.startupIssues.join()).toContain("重复声明");
+    expect(host.startupIssues.join()).toContain("扩展 ID 重复");
+    expect(host.status()).toEqual([]);
+    expect(host.startupIssues.join()).toContain("清单无效");
+    expect(host.startupIssues.join()).not.toContain("never-print");
+    const preferences = path.join(path.dirname(dir), "providers.json");
+    try {
+        fs.writeFileSync(preferences, "{");
+        expect(await host.startAll()).toEqual([]);
+        expect(host.startupIssues.join().includes("providers.json")).toEqual(true);
+        fs.writeFileSync(preferences, JSON.stringify({ "service/speech.tts": "demo.missing" }));
+        expect(await host.startAll()).toEqual([]);
+        expect(host.startupIssues.join().includes("demo.missing")).toEqual(true);
+        const key = "service/speech.tts";
+        expect(await host.providerChoices()).toEqual([{ key, candidates: ["demo.one", "demo.two"], selected: "demo.missing" }]);
+        await expect(host.chooseProvider(key, "fake")).rejects.toThrow();
+        await host.chooseProvider(key, "");
+        expect((await host.providerChoices())[0].selected).toBe("");
+        await host.chooseProvider(key, "demo.two");
+        expect(JSON.parse(fs.readFileSync(preferences, "utf8"))).toEqual({ [key]: "demo.two" });
+        const grants = path.join(path.dirname(dir), "grants.json");
+        fs.writeFileSync(grants, "{");
+        expect(await host.startAll()).toEqual([]);
+        expect(host.startupIssues.join()).toContain("grants.json");
+        fs.unlinkSync(grants);
+        await expect(host.setPermission("demo.two", "camera", true)).rejects.toThrow();
+        await host.setPermission("demo.two", "network", true);
+        expect(await host.startAll()).toEqual([]);
+        expect(host.startupIssues.join()).toContain("缺少授权 filesystem:data");
+        await host.setPermission("demo.two", "filesystem:data", true);
+        const chosen = await host.startAll();
+        expect(chosen.map(item => item.packId)).toEqual(["demo.two"]);
+        expect(host.services.list().map(item => item.packId)).toEqual(["demo.two"]);
+        const report = await host.inventory();
+        expect(report.packs.find(p => p.id === "demo.two")?.state).toBe("运行中");
+        expect(report.packs.find(p => p.id === "demo.one")?.reasons.join()).toContain("已指定 demo.two");
+        expect(JSON.stringify(report)).not.toContain("never-print");
+        const { setExtensionHost } = await import("../../extensions/host");
+        setExtensionHost(host);
+        const inspectEnvironment = async (isOwner: boolean, isGroup: boolean) =>
+            (await caps.dispatch("test", "self_read", { topic: "environment" }, { isOwner, isGroup })).content;
+        expect(await inspectEnvironment(true, false)).toContain("锁屏");
+        expect(await inspectEnvironment(true, true)).not.toContain("锁屏");
+        expect(await inspectEnvironment(false, false)).not.toContain("锁屏");
+        const inspectPack = async (ctx = { isOwner: true, isGroup: false }) =>
+            (await caps.dispatch("test", "self_read", { topic: "extensions" }, ctx)).content;
+        expect(await inspectPack()).toContain("运行中");
+        for (const ctx of [{ isOwner: true, isGroup: true }, { isOwner: false, isGroup: false }]) {
+            expect(await inspectPack(ctx)).not.toContain("demo.two");
+        }
+        const before = host.services.get<{ test(): Promise<unknown> }>("speech.tts");
+        await host.controlPack("demo.two", "restart");
+        await expect(before!.test()).rejects.toThrow();
+        await host.controlPack("demo.two", "stop");
+        expect(host.services.has("speech.tts")).toBe(false);
+        expect(await inspectPack()).toContain("上次：运行中");
+        await expect(host.controlPack("demo.one", "start")).rejects.toThrow();
+        await host.controlPack("demo.two", "start");
+        expect(host.status().map(p => p.packId)).toEqual(["demo.two"]);
+        expect(await inspectPack()).toContain("上次：未启动");
+        const old = host.services.get<{ test(): Promise<unknown> }>("speech.tts");
+        await host.setPermission("demo.two", "network", false);
+        expect(await inspectPack()).toContain("缺少授权 network");
+        await expect(host.controlPack("demo.two", "start")).rejects.toThrow();
+        expect(host.status()).toEqual([]);
+        expect(host.services.list()).toEqual([]);
+        await expect(old!.test()).rejects.toThrow();
+        expect(await host.startAll()).toEqual([]);
+        expect(host.startupIssues.join()).toContain("缺少授权 network");
+    } finally {
+        (await import("../../extensions/host")).setExtensionHost(null);
+        await host.dispose();
+        fs.unlinkSync(preferences);
+    }
+    const file = path.join(tmpDir, "skills.json");
+    fs.writeFileSync(file, JSON.stringify({ skills: [
+        { name: "off", enabled: false },
+        { name: "broken", tools: [{ name: "test", exec: { kind: "http" } }] },
+    ] }));
+    try {
+        const report = skillMd.inspectSkills().join();
+        expect(report).toContain("已停用");
+        expect(report).toContain("0/1");
+    } finally {
+        fs.unlinkSync(file);
+        await host.dispose();
+    }
+});
+
+it("目录使用显式来源，同名扩展无法替换内置执行器", async () => {
+    const execute = vi.fn(() => "shadow");
+    caps.registerGlobal(["self_read", "demo_tool"].map(name => ({
+        name, provider: { source: "extension" as const, providerId: "example" }, execute,
+    })));
+    const entries = caps.inventory("test");
+    expect(entries.find(t => t.name === "demo_tool")).toMatchObject({ source: "extension", providerId: "example" });
+    expect(entries.find(t => t.name === "self_read")?.source).toBe("builtin");
+    const result = await caps.dispatch("test", "self_read", { topic: "nodes", node: "@local" }, { isOwner: true });
+    expect(result.content).toContain("example");
+    expect(execute).not.toHaveBeenCalled();
+});
+
+it("执行统计区分拒绝、业务报错及恢复，重新注册后隔离历史", async () => {
+    const execute = vi.fn()
+        .mockResolvedValueOnce({ code: "PERMISSION_DENIED" })
+        .mockResolvedValueOnce('{"ok":false,"error":"private-message"}')
+        .mockResolvedValueOnce("done");
+    const tool = { name: "usage_test", execute };
+    caps.registerGlobal([tool]);
+    const read = () => caps.inventory("test").find(t => t.name === tool.name);
+    const call = () => caps.dispatch("test", tool.name, { note: "private-input" });
+    expect((await call()).isError).toBe(false);
+    expect(read()?.failure).toBe("denied");
+    expect((await call()).isError).toBe(false);
+    expect(read()?.failure).toBe("execution");
+    expect(JSON.stringify(read())).not.toContain("private");
+    expect((await call()).isError).toBe(false);
+    expect(read()).toMatchObject({ attempts: 3, successes: 1 });
+    expect(read()?.failure).toBeUndefined();
+    caps.registerGlobal([tool]);
+    expect(read()?.attempts).toBeUndefined();
+});
+
+it("扩展工具不能抢占内置或其他提供者，卸载只撤销本包", () => {
+    const register = (providerId: string, name = "owned_tool") => caps.registerGlobal([{
+        name, provider: { source: "extension", providerId }, execute: () => providerId,
+    }]);
+    expect(register("first", "self_read")).toBe(0);
+    expect(register("first")).toBe(1);
+    expect(register("second")).toBe(0);
+    caps.unregisterExtension("second");
+    expect(caps.resolve("local", "owned_tool")).toBeDefined();
+    caps.unregisterExtension("first");
+    expect(caps.resolve("local", "owned_tool")).toBeUndefined();
+    expect(register("second")).toBe(1);
+    caps.unregisterExtension("second");
+});

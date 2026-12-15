@@ -95,6 +95,10 @@ function toFrontendName(raw: string): string {
 
 // ───────────────────────── MCP ─────────────────────────
 
+const health = new Map<string, string>();
+export function discoveryHealth() {
+  return [...health.entries()];
+}
 let serverRevision = 0;
 let toolsChanged: (() => void) | undefined;
 
@@ -105,9 +109,12 @@ export function onToolsChanged(listener: () => void): void {
 export function setMcpServers(list: McpServerConfig[]): void {
   const revision = ++serverRevision;
   mcpServers.clear();
+  mcpSessions.clear();
+  health.clear();
   mcpTools.clear();
   for (const cfg of list) {
     mcpServers.set(cfg.id, cfg);
+    health.set(cfg.id, cfg.enabled ? "正在发现工具" : "已停用");
     if (cfg.enabled) {
       void refreshMcpServer(cfg, revision); // 异步拉取工具，不阻塞
     }
@@ -119,17 +126,36 @@ export function getMcpServers(): McpServerConfig[] {
   return Array.from(mcpServers.values());
 }
 
+export async function recheckServer(id: string): Promise<string> {
+  const cfg = mcpServers.get(id);
+  if (!cfg) return "未找到该服务 ID。";
+  if (!cfg.enabled) return "该服务已停用。";
+  if (health.get(id) === "正在发现工具") return "工具清单正在刷新，请稍后查看诊断。";
+  const revision = serverRevision;
+  health.set(id, "正在发现工具");
+  if (cfg.url) mcpSessions.delete(cfg.id);
+  for (const [name, tool] of mcpTools) {
+    if (tool.mcpServerId === id) mcpTools.delete(name);
+  }
+  toolsChanged?.();
+  await refreshMcpServer(cfg, revision);
+  return revision === serverRevision ? health.get(id)! : "配置已变更，请查看最新诊断。";
+}
+
 async function refreshMcpServer(cfg: McpServerConfig, revision: number): Promise<void> {
   try {
     if (cfg.transport === "http" && cfg.url) {
-      const session = await ensureMcpSession(cfg.url);
+      const session = await ensureMcpSession(cfg.id, cfg.url);
       const listed = await mcpJsonRpc(cfg.url, session.sessionId, "tools/list", {});
-      const tools = (listed?.result?.tools ?? []) as Array<{
+      if (!Array.isArray(listed?.result?.tools)) throw new Error("Invalid tools response");
+      const tools = listed.result.tools as Array<{
         name: string;
         description?: string;
         inputSchema?: unknown;
       }>;
       if (revision !== serverRevision) return;
+      if (tools.some(t => !t?.name)) throw new Error("Invalid tool name");
+      health.set(cfg.id, tools.length ? "发现工具 " + tools.length + " 个" : "工具清单为空，请检查服务端工具配置");
       for (const t of tools) {
         const fnName = toFrontendName(`mcp_${cfg.name}_${t.name}`);
         const resolved: ResolvedTool = {
@@ -151,31 +177,25 @@ async function refreshMcpServer(cfg: McpServerConfig, revision: number): Promise
       // stdio 型：spawn 子进程并通过 stdio 做 JSON-RPC（简化：仅支持一次性 tools/list）。
       const listed = await callStdioMcp(cfg);
       if (revision !== serverRevision) return;
-      for (const t of listed) {
-        const fnName = toFrontendName(`mcp_${cfg.name}_${t.name}`);
-        mcpTools.set(fnName, {
-          source: "mcp",
-          mcpServerId: cfg.id,
-          mcpToolName: t.name,
-          schema: {
-            function: {
-              name: fnName,
-              description: t.description || `MCP 工具（${cfg.name} / ${t.name}）`,
-              parameters: t.inputSchema || { type: "object", properties: {} },
-            },
-          },
-        });
-      }
-      console.log(`[frontend-tools] MCP server(stdio) "${cfg.name}" 载入 ${listed.length} 个工具`);
+      health.set(cfg.id, "发现 " + listed.length + " 个工具，桌宠版 stdio 仅可发现，调用请使用 HTTP 服务");
+    } else {
+      health.set(cfg.id, "配置不完整，请检查地址或启动命令");
     }
     toolsChanged?.();
   } catch (e) {
-    console.error(`[frontend-tools] 刷新 MCP server "${cfg.name}" 失败:`, e instanceof Error ? e.message : String(e));
+    if (revision !== serverRevision) return;
+    const message = e instanceof Error ? e.message : "";
+    const reason = /超时|timeout|abort/i.test(message) ? "请求超时，请检查服务响应" :
+      /HTTP (401|403)/.test(message) ? "认证失败，请检查授权" :
+      cfg.transport === "stdio" ? "进程通信失败，请检查命令及运行环境" : "工具发现失败，请检查地址及服务响应";
+    health.set(cfg.id, reason);
+    if (cfg.url) mcpSessions.delete(cfg.id);
+    console.warn("[frontend-tools] MCP", cfg.id, reason);
   }
 }
 
-async function ensureMcpSession(url: string): Promise<{ endpoint: string; sessionId?: string }> {
-  const existing = mcpSessions.get(url);
+async function ensureMcpSession(id: string, url: string): Promise<{ endpoint: string; sessionId?: string }> {
+  const existing = mcpSessions.get(id);
   if (existing) return existing;
   // initialize 握手，拿到 session id
   const res = await mcpRawPost(url, undefined, {
@@ -188,15 +208,17 @@ async function ensureMcpSession(url: string): Promise<{ endpoint: string; sessio
       clientInfo: { name: "kirari-desktop", version: "0.3.2" },
     },
   });
+  if (res.body?.error) throw new Error("MCP initialize failed");
   const sessionId = res.headers["mcp-session-id"];
   const session = { endpoint: url, sessionId };
-  mcpSessions.set(url, session);
+
   // 发送 initialized 通知
   await mcpRawPost(url, sessionId, {
     jsonrpc: "2.0",
     method: "notifications/initialized",
     params: {},
   });
+  if (mcpServers.get(id)?.url === url) mcpSessions.set(id, session);
   return session;
 }
 
@@ -228,6 +250,7 @@ async function mcpRawPost(
     headers,
     body: JSON.stringify(payload),
   }, 30000);
+  if (!resp.ok) throw new Error("HTTP " + resp.status);
   const text = await resp.text();
   const hdr: Record<string, string> = {};
   resp.headers.forEach((v, k) => (hdr[k.toLowerCase()] = v));
@@ -253,7 +276,16 @@ async function callStdioMcp(cfg: McpServerConfig): Promise<Array<{ name: string;
     try {
       const child = spawn(cfg.command!, cfg.args ?? [], { stdio: ["pipe", "pipe", "pipe"] });
       let buf = "";
-      const tools: Array<{ name: string; description?: string; inputSchema?: unknown }> = [];
+      const timer = setTimeout(() => {
+        reject(new Error("MCP timeout"));
+        child.kill();
+      }, 4000);
+      child.once("close", () => {
+        clearTimeout(timer);
+        reject(new Error("MCP closed"));
+      });
+      child.stdin.on("error", reject);
+      child.stderr.resume();
       const send = (obj: unknown) => child.stdin.write(JSON.stringify(obj) + "\n");
       child.stdout.on("data", (d: Buffer) => {
         buf += d.toString();
@@ -267,7 +299,8 @@ async function callStdioMcp(cfg: McpServerConfig): Promise<Array<{ name: string;
               send({ jsonrpc: "2.0", method: "notifications/initialized", params: {} });
               send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
             } else if (msg.id === 2 && msg.result) {
-              resolve(msg.result.tools ?? []);
+              if (Array.isArray(msg.result.tools)) resolve(msg.result.tools);
+              else reject(new Error("Invalid tools response"));
               child.kill();
             }
           } catch {
@@ -282,10 +315,7 @@ async function callStdioMcp(cfg: McpServerConfig): Promise<Array<{ name: string;
         method: "initialize",
         params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "kirari-desktop", version: "0.3.2" } },
       });
-      setTimeout(() => {
-        child.kill();
-        resolve(tools);
-      }, 4000);
+
     } catch (e) {
       reject(e);
     }
@@ -372,7 +402,7 @@ export async function executeTool(frontendName: string, args: Record<string, unk
       const cfg = mcpServers.get(resolved.mcpServerId);
       if (!cfg) return `MCP server 不存在：${resolved.mcpServerId}`;
       if (cfg.transport === "http" && cfg.url) {
-        const session = await ensureMcpSession(cfg.url);
+        const session = await ensureMcpSession(cfg.id, cfg.url);
         const res = await mcpJsonRpc(cfg.url, session.sessionId, "tools/call", {
           name: resolved.mcpToolName,
           arguments: args || {},

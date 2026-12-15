@@ -1,3 +1,10 @@
+import { buildPersonaBlock } from "./ai/reply/persona";
+import { buildCharter } from "./ai/reply/charter";
+import { analysisModel } from "./ai/analysisModel";
+import { Care } from "./care";
+import { suggestPersonaBehavior, analyzeCareTurn, judgeMood, suggestPreferences, judgeFollowUp } from "./ai/memoryJudge";
+import { environment } from "./environment";
+import { powerMonitor } from "electron";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, protocol, screen, shell, Tray } from "electron";
 import type { OpenDialogOptions, ProtocolResponse } from "electron";
 import fs from "fs";
@@ -32,7 +39,7 @@ import { registerFrontendTools, initEngine, shutdownEngine, chat as engineChat, 
 import { NetManager, SYNC_FIELDS } from "kirari-net";
 import type { HostExecutor, RelayBackfill } from "kirari-net";
 import { setupNetIpc } from "./net/ipc";
-import { getRecentMessages, saveMessage as saveChatMessage, LOCAL_UID } from "./ai/db/storage";
+import { getSessionMessages, saveMessage as saveChatMessage, LOCAL_UID } from "./ai/db/storage";
 import { buildProactiveRunnerMessages, createProactiveConversationContext, createSafeConversationContextProvider, runProactiveSingleStep } from "./ai/conversationContext";
 import { isOwnerLocalSession } from "./ai/presence/presenceHooks";
 import { readInteraction, writeInteraction } from "./biliIpc";
@@ -228,6 +235,7 @@ const clientConfig = loadClientConfig();
  */
 function setPresenceFocus(on: boolean): void {
   clientConfig.presenceFocus = on;
+  environment.setDevice("focus", on);
   try {
     saveClientConfig();
   } catch (e) {
@@ -546,6 +554,86 @@ ipcMain.handle("bili:interaction:set", (_e, patch: any) => writeInteraction(patc
 
 // ---- 扩展包（路线 A：宿主内置页面，装了包导航才出现）----
 // 渲染层据此决定是否显示「语音」设置页；没有扩展宿主或没装包时为空数组。
+ipcMain.handle("ext:control", async (event, id: string, action: string) => {
+  if (event.sender !== settingsWindow?.webContents) throw new Error("仅设置窗口可管理扩展");
+  const host = getExtensionHost();
+  if (!host) throw new Error("扩展宿主尚未就绪");
+  await host.controlPack(id, action);
+});
+
+ipcMain.handle("care:preferences", async (event, content?: string, ignore = false) => {
+  if (event.sender !== settingsWindow?.webContents) throw new Error("仅设置窗口可管理主人偏好");
+  const sessionId = chatSessionService?.getSessionId();
+  if (!sessionId || !isOwnerLocalSession(sessionId)) throw new Error("请先打开主人本机聊天");
+  const memory = await import("./ai/services/memory");
+  const rows = await getSessionMessages(sessionId, 60);
+  if (content !== undefined) {
+    if (!ignore) await memory.confirmPreference(content, rows, sessionId);
+    new Care(KIRARI_HOME_PATHS.home).discardCandidate(rows, content);
+    return [];
+  }
+  const care = new Care(KIRARI_HOME_PATHS.home);
+  const { preferenceLines } = await import("./ai/memoryJudge");
+  const cached = care.pendingPreferences(rows, preferenceLines(rows, memory.isSensitive));
+  if (cached.length) return cached;
+  const model = analysisModel(care.read().analysisModel);
+  if (model) return suggestPreferences(model, rows, memory.isSensitive);
+  const cfg = readModelConfigFile();
+  if (!cfg.key || !cfg.model || !cfg.endpoint) throw new Error("请先配置模型");
+  const ctx = ensureContext({
+    model: cfg.model, endpoint: cfg.endpoint, key: cfg.key, userid: LOCAL_UID,
+    searchProvider: cfg.searchProvider, searchKey: cfg.searchKey, searchEndpoint: cfg.searchEndpoint,
+  });
+  return suggestPreferences(ctx, rows, memory.isSensitive);
+});
+
+ipcMain.handle("care:profile", async (event, change) => {
+  if (event.sender !== settingsWindow?.webContents) throw new Error("仅设置窗口可管理主人画像");
+  return (await import("./ai/services/memory")).ownerProfile(change);
+});
+
+ipcMain.handle("care:persona-suggestion", (event, persona: string) => {
+  if (event.sender !== settingsWindow?.webContents) throw new Error("仅设置窗口可生成人格建议");
+  const model = analysisModel(new Care(KIRARI_HOME_PATHS.home).read().analysisModel);
+  if (model) return suggestPersonaBehavior(model, persona);
+  const cfg = readModelConfigFile();
+  if (!cfg.key || !cfg.model || !cfg.endpoint) throw new Error("请先配置模型");
+  return suggestPersonaBehavior(ensureContext({ model: cfg.model, endpoint: cfg.endpoint, key: cfg.key, userid: LOCAL_UID }), persona);
+});
+
+ipcMain.handle("care:settings", (event, input) => {
+  if (event.sender !== settingsWindow?.webContents) throw new Error("仅设置窗口可管理关心偏好");
+  const care = new Care(KIRARI_HOME_PATHS.home);
+  if (input?.behavior !== undefined) return care.saveBehavior(input.behavior);
+  if (input?.dismiss !== undefined) return care.dismiss(input.dismiss);
+  return input === undefined ? care.read() : care.save(input);
+});
+
+ipcMain.handle("ext:inventory", async event => {
+  if (event.sender !== settingsWindow?.webContents) throw new Error("仅设置窗口可查看扩展详情");
+  const host = getExtensionHost();
+  if (!host) throw new Error("扩展宿主尚未就绪");
+  return host.inventory();
+});
+
+ipcMain.handle("ext:permissions", async (event, id?: string, permission?: string, allow?: boolean) => {
+  if (event.sender !== settingsWindow?.webContents) throw new Error("仅设置窗口可管理授权");
+  const host = getExtensionHost();
+  if (!host) throw new Error("扩展宿主尚未就绪");
+  if (id !== undefined && permission !== undefined && allow !== undefined) {
+    await host.setPermission(id, permission, allow);
+  }
+  return host.permissionChoices();
+});
+
+ipcMain.handle("ext:providers", async (event, key?: string, id?: string) => {
+  if (event.sender !== settingsWindow?.webContents) throw new Error("仅设置窗口可管理扩展");
+  const host = getExtensionHost();
+  if (!host) throw new Error("扩展宿主尚未就绪");
+  if (key !== undefined && id !== undefined) await host.chooseProvider(key, id);
+  return { rows: await host.providerChoices(), issues: host.startupIssues };
+});
+
 ipcMain.handle("ext:installed", async () => {
   try {
     const host = getExtensionHost();
@@ -2519,6 +2607,13 @@ ipcMain.handle("presence:set-focus", (_event, on: unknown) => {
 });
 
 app.whenReady().then(async () => {
+  environment.setDevice("focus", !!clientConfig.presenceFocus);
+  environment.setDevice("suspended", false);
+  if (powerMonitor.getSystemIdleState(60) === "locked") environment.setDevice("locked", true);
+  powerMonitor.on("lock-screen", () => environment.setDevice("locked", true));
+  powerMonitor.on("unlock-screen", () => environment.setDevice("locked", false));
+  powerMonitor.on("suspend", () => environment.setDevice("suspended", true));
+  powerMonitor.on("resume", () => environment.setDevice("suspended", false));
   // 安装向导「开机自动启动」勾选：以一次性标志拉起本进程，仅写入登录项后退出，
   // 不创建任何窗口（避免闪窗）。保证与设置界面勾选走同一套 Electron 登录项机制。
   if (process.argv.includes("--set-auto-launch")) {
@@ -2582,16 +2677,19 @@ app.whenReady().then(async () => {
       locale: app.getLocale(),
       onCapabilities: (packId, cap, invoke) => {
         // 扩展包贡献的工具直接进能力注册表，模型即可调用。
-        aiCapabilities.registerGlobal([
+        const registered = aiCapabilities.registerGlobal([
           {
+            provider: { source: "extension", providerId: packId },
             name: cap.name,
             description: cap.description || "",
             parameters: cap.parameters,
             execute: (args: unknown) => invoke(cap.name, args),
           },
         ]);
+        if (!registered) throw new Error("工具名称冲突或无效 " + cap.name);
         console.log(`[ext] ${packId} 贡献能力：${cap.name}`);
       },
+      onRemoveCapabilities: aiCapabilities.unregisterExtension,
       onError: (packId, message) => console.warn(`[ext] ${packId} 不可用：${message}`),
     });
     setExtensionHost(host);
@@ -2599,7 +2697,7 @@ app.whenReady().then(async () => {
       .startAll()
       .then((list) => {
         if (!list.length) {
-          console.log("[ext] 未安装扩展包");
+          console.log("[ext] 暂无已启动的扩展包");
           return;
         }
         for (const s of list) {
@@ -2624,7 +2722,29 @@ app.whenReady().then(async () => {
   //    必须先迁 chat-session.json（那份带着图片和情绪，数据最全），
   //    再迁 kirari.db（只有被裁剪过的纯文本），顺序反了会丢东西。
   const userDataDir = KIRARI_HOME_PATHS.home;
-  initEngine({ dbPath: HOME_PATHS.database });
+  let reviewTimer: ReturnType<typeof setTimeout> | undefined;
+  let reviewGeneration = 0;
+  initEngine({
+    dbPath: HOME_PATHS.database,
+    afterReply(session, ctx) {
+      if (session !== localSessionId || !isOwnerLocalSession(session)) return;
+      const generation = ++reviewGeneration;
+      clearTimeout(reviewTimer);
+      const valid = () => generation === reviewGeneration && session === localSessionId && !ctx.closed;
+      reviewTimer = setTimeout(async () => {
+        try {
+          const care = new Care(KIRARI_HOME_PATHS.home);
+          const state = care.read();
+          if (!state.afterChat || !valid()) return;
+          const memory = await import("./ai/services/memory");
+          await care.review(await getSessionMessages(session, 16), input => analyzeCareTurn(analysisModel(state.analysisModel) || ctx, input),
+            memory.isSensitive, valid);
+        } catch {
+          console.warn("[care] 对话后分析未完成");
+        }
+      }, 5000);
+    },
+  });
 
   // 组网（活锁模型）：本机既可以作为主机（为其他设备提供出口），
   // 也可以作为叶子（把请求上行给主机）。角色由用户在设置里选，随时可换。
@@ -2649,6 +2769,7 @@ app.whenReady().then(async () => {
   netManager = new NetManager(path.dirname(HOME_PATHS.netState), {
     runtime: { product: "desktop", version: app.getVersion() },
     onSnapshot: (snap) => {
+      environment.observeNetwork(snap);
       for (const win of [petWindow, chatWindow, settingsWindow]) {
         if (win && !win.isDestroyed()) win.webContents.send("net:state", snap);
       }
@@ -3110,10 +3231,12 @@ app.whenReady().then(async () => {
   // 那会带上全部工具与几万 token，surfcore 的桌宠载体也是这么做的）。
   // 返回 false = 模型说 SKIP / 调用失败 → 调度层按 failed 记账并重试。
   const proactiveContextProvider = createSafeConversationContextProvider(async (sessionId, limit) => {
-    const rows = await getRecentMessages(sessionId, limit);
-    return rows.map((row) => ({ role: row.role, content: row.content }));
+    const rows = await getSessionMessages(sessionId, limit);
+    return rows.map(row => ({ role: row.role as import("./ai/db/storage").StoredMessage["role"], content: row.content, timestamp: row.timestamp }));
   });
   presenceSchedule.setPresenceRunner(async ({ prompt }) => {
+    if (environment.quiet) return false;
+    const revision = environment.revision;
     const chat = chatSessionService;
     const sessionId = chat?.getSessionId() || "";
     // Read private history only from the currently initialized owner-local chat.
@@ -3138,6 +3261,26 @@ app.whenReady().then(async () => {
       userid: LOCAL_UID,
     });
     try {
+      const care = new Care(KIRARI_HOME_PATHS.home);
+      const loadHistory = (limit: number) => isOwnerLocal ? getSessionMessages(sessionId, limit) : Promise.resolve([]);
+      const history = await loadHistory(500);
+      const profile = isOwnerLocal
+          ? await (await import("./ai/services/memory")).ownerProfile()
+          : [];
+      const decision = care.decide(history, Date.now(), profile);
+      if (decision.blocked) return false;
+      const signal = environment.ownerSignal(history.map(row => ({ role: row.role, at: row.timestamp, content: row.content })));
+      if (signal === "quiet") return false;
+      const analysis = analysisModel(decision.state.analysisModel) || ctx;
+      const mood = decision.state.gentle && decision.state.semanticMood
+          ? decision.cachedMood || await judgeMood(analysis, history) : "";
+      if (mood === "quiet") return false;
+      const tone = decision.state.gentle && (mood === "gentle" || (mood !== "resolved" && signal === "gentle")) ? "\n主人近期可能有压力。尊重原话，语气轻一些，不追问、不诊断，允许保持安静。" : "";
+      const inferred = tone ? "" : await decision.infer(
+          evidence => judgeFollowUp(analysis, evidence),
+          (await import("./ai/services/memory")).isSensitive,
+      );
+      const extensionHint = !inferred && decision.state.events && !decision.prompt && !tone && isOwnerLocal ? environment.hint(recentTurns) : undefined;
       const parentSessionId = isOwnerLocal ? sessionId : undefined;
       const contextSessionId = parentSessionId || `presence:${LOCAL_UID}`;
       const conversationContext = createProactiveConversationContext({
@@ -3151,11 +3294,13 @@ app.whenReady().then(async () => {
         { maxRounds: 1, webSearchCap: 0, correctionWebSearchCap: 0, maxTokens: 200, timeoutFloorMs: 1000, timeoutPerRoundMs: 0, timeoutCapMs: 60000 },
         async () => ctx.openai.chat.completions.create({
           model: ctx.model,
-          messages: buildProactiveRunnerMessages(frontendTools.collectBasePersona() || "", conversationContext),
+          messages: buildProactiveRunnerMessages(buildPersonaBlock(frontendTools.collectBasePersona()) + buildCharter() + tone + inferred + decision.style + decision.prompt + (extensionHint?.prompt || ""), conversationContext),
           max_tokens: 200,
           temperature: 0.9,
         }),
       );
+      if (environment.quiet || revision !== environment.revision) return false;
+      if (extensionHint && !extensionHint.consume()) return false;
       const text = (completion.choices?.[0]?.message?.content || "").trim();
       if (!text || /^SKIP$/i.test(text)) {
         console.log("[presence] 她决定这轮不说话（SKIP）");
@@ -3165,7 +3310,9 @@ app.whenReady().then(async () => {
       const speech = text.replace(/^["「『](.*)["」』]$/u, "$1").trim();
       if (!speech) return false;
       // 带情绪标签 wave（打招呼/主动搭话），表现层先播 wave 再说话
-      return ensureChatSessionService().injectProactiveMessage(speech, "wave");
+      const fresh = await loadHistory(6);
+      if (revision !== environment.revision || (chat?.getSessionId() || "") !== sessionId) return false;
+      return decision.deliver(fresh, () => ensureChatSessionService().injectProactiveMessage(speech, "wave"));
     } catch (e) {
       console.warn("[presence] 主动搭话生成失败:", e instanceof Error ? e.message : e);
       return false;

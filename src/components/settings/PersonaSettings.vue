@@ -7,6 +7,8 @@ import { onMounted, ref } from "vue";
 import { useApiToken } from "../../composables/useApiToken";
 import SettingsIcon from "./SettingsIcon.vue";
 
+import PersonaBehavior from "./PersonaBehavior.vue";
+
 const emit = defineEmits<{ saved: [msg?: string] }>();
 
 const { isLoading, error, getModelConfig, setModelConfig } = useApiToken();
@@ -127,5 +129,6 @@ onMounted(() => {
         <p class="sk-note">{{ PRESET_PERSONA }}</p>
       </div>
     </div>
+    <PersonaBehavior :persona="personaInput" />
   </section>
 </template>

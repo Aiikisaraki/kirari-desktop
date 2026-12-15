@@ -873,6 +873,18 @@ export async function findMemoryByContent(subject: string, content: string): Pro
     return row ? mapMemoryRow(row) : null;
 }
 
+export function changeOwnerMemory(id: number, original: string, content: string | null, secret: boolean) {
+    const db = getDb();
+    const where = " WHERE subject = 'owner::local' AND deleted = 0 AND id = ? AND content = ?";
+    if (content === null) {
+        return db.prepare("UPDATE memories SET deleted = 1, updated_at = CURRENT_TIMESTAMP" + where)
+            .run(id, original).changes > 0;
+    }
+    return db.prepare("UPDATE memories SET content = ?, source = 'owner_edit', epistemic = 'fact', " +
+        "visibility = CASE WHEN ? = 1 OR visibility = 'secret' THEN 'secret' ELSE 'private' END, " +
+        "updated_at = CURRENT_TIMESTAMP" + where).run(content, secret ? 1 : 0, id, original).changes > 0;
+}
+
 export async function updateMemory(
     id: number,
     patch: { content?: string; visibility?: string; importance?: number },

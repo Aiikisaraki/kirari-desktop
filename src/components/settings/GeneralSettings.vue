@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CareSettings from "./CareSettings.vue";
 /**
  * 通用：桌宠备注名 + 开机自启 + 她的状态（在场感）。
  * 「桌宠自带大脑」，所以这里没有本地/远程部署切换。
@@ -200,5 +201,6 @@ onMounted(() => {
         <p class="sk-note">
             这台机器上的桌宠自带大脑，不需要再连服务端。想让几台设备共用一个大脑，去「连接 → 组网」。
         </p>
+        <CareSettings />
     </section>
 </template>

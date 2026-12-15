@@ -31,6 +31,7 @@ export interface RuntimeOptions {
     /** 拉起进程并完成握手的超时 */
     startTimeoutMs?: number;
     /** 事件回调（sidecar 主动上报） */
+    onHealth?: (failed: boolean) => void;
     onEvent?: (evt: RuntimeEvent) => void;
 }
 
@@ -44,6 +45,7 @@ export class ExtensionRuntime {
     private starting: Promise<void> | null = null;
     private idleTimer: NodeJS.Timeout | null = null;
     private disposed = false;
+    idle = false;
     private lastError = "";
 
     constructor(discovered: DiscoveredExtension, opts: RuntimeOptions) {
@@ -119,6 +121,12 @@ export class ExtensionRuntime {
             }
         });
         this.client = client;
+        child.once("exit", () => {
+            if (this.client === client && !this.disposed) {
+                this.lastError = "unexpected exit";
+                this.opts.onHealth?.(true);
+            }
+        });
 
         try {
             await client.request(
@@ -132,6 +140,8 @@ export class ExtensionRuntime {
             this.client = null;
             throw new Error("扩展包启动失败（" + m.id + "）：" + this.lastError);
         }
+        this.idle = false;
+        if (this.lastError) this.opts.onHealth?.(false);
         this.lastError = "";
         this.touch();
     }
@@ -209,6 +219,7 @@ export class ExtensionRuntime {
         this.idleTimer = setTimeout(() => {
             if (!this.isRunning) return;
             console.log("[ext] 空闲回收：" + this.packId);
+            this.idle = true;
             this.client?.dispose();
             this.client = null;
         }, idle);

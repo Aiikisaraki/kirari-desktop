@@ -134,6 +134,7 @@ describe("阶段 E · 按需子 agent", () => {
         const out = await caps.dispatch("local::e", "subagent", { goal: "x" }, { uid: 1 });
         expect(out.isError).toBe(false);
         expect(out.content.startsWith("error:")).toBe(true);
+        expect(caps.inventory("local::e").find(t => t.name === "subagent")?.failure).toBe("execution");
     });
 });
 

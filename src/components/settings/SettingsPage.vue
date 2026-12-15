@@ -7,6 +7,7 @@
  *   · 每个设置页只负责自己的卡片内容，页头文案统一在 sections.ts 里维护；
  *   · 换页用 :key 强制重挂载，切完把滚动条归零，避免上个页面滚过的位置留在新页面上。
  */
+import ProviderSettings from "./ProviderSettings.vue";
 import { computed, nextTick, onMounted, provide, ref, type Component } from "vue";
 import WindowChrome from "../common/WindowChrome.vue";
 import SettingsIcon from "./SettingsIcon.vue";
@@ -117,7 +118,7 @@ async function loadInstalledExtensions() {
             extApi?: { listInstalledPacks?: () => Promise<{ ok: boolean; packs?: { packId: string; contributions: { type: string; id: string }[] }[] }> };
         };
         const res = await w.extApi?.listInstalledPacks?.();
-        if (!res?.ok || !res.packs?.length) return;
+        if (!res?.ok || !res.packs) return;
         const ids = new Set<string>();
         for (const pack of res.packs) {
             for (const c of pack.contributions) {
@@ -160,7 +161,8 @@ onMounted(() => {
                         </div>
                     </header>
 
-                    <component :is="activeComponent" :key="activeId" @saved="flashSaved" />
+                    <ProviderSettings v-if="activeId === 'extensions'" @changed="loadInstalledExtensions" />
+                    <component v-else :is="activeComponent" :key="activeId" @saved="flashSaved" />
                 </div>
             </main>
         </div>

@@ -21,7 +21,87 @@ const registry = new CapabilityRegistry();
 const executorById = new Map<string, (args: any, ctx: any) => Promise<any> | any>();
 const connectionExecutors = new Map<string, Map<string, (args: any, ctx?: any) => Promise<any>>>();
 
+type Provider = { source: "mcp" | "skill" | "extension"; providerId: string };
+const providers = new WeakMap<Capability, Provider>();
+const builtinExecutors = new Map<string, BuiltinModule["dispatch"]>();
+type Failure = "timeout" | "denied" | "execution" | "missing_executor" | "connection";
+type Usage = {
+    attempts: number;
+    successes: number;
+    lastCompletedAt: number;
+    lastVerifiedAt?: number;
+    failure?: Failure;
+};
+// 每次重新注册都产生新的能力对象，旧调用晚到时只更新旧对象。
+const usage = new WeakMap<Capability, Usage>();
+
+function recordCompletion(cap: Capability, failure?: Failure) {
+    const previous = usage.get(cap);
+    const now = Date.now();
+    usage.set(cap, {
+        attempts: (previous?.attempts ?? 0) + 1,
+        successes: (previous?.successes ?? 0) + (failure ? 0 : 1),
+        lastCompletedAt: now,
+        lastVerifiedAt: failure ? previous?.lastVerifiedAt : now,
+        failure,
+    });
+}
+
+function resultFailure(raw: any): Failure | undefined {
+    if (typeof raw === "string") {
+        if (/^\s*(?:仅限.*主人|（权限不足|现在是在群里，|关于.+这件事我暂时不方便|permission denied|forbidden)/i.test(raw)) return "denied";
+        if (/^\s*(?:error:|前端工具执行错误：|无法执行工具：|前端无此工具：|HTTP [45]\d\d)/i.test(raw)) return "execution";
+        if (!raw.trimStart().startsWith("{")) return;
+        try { raw = JSON.parse(raw); } catch { return; }
+    }
+    if (!raw || typeof raw !== "object") return;
+    const code = raw.code ?? raw.error?.code;
+    if (["FORBIDDEN", "PERMISSION_DENIED", 401, 403].includes(code)) return "denied";
+    if (raw.ok === false || raw.success === false || raw.isError === true || raw.error) return "execution";
+}
+
 let builtinLoaded = false;
+
+// 只撤销上一次 MCP/技能注册的执行器，保留其他来源后来提供的同名工具。
+let managed = new Map<string, unknown>();
+export function replaceManagedTools(tools: Parameters<typeof registerGlobal>[0]) {
+    const count = registerGlobal(tools);
+    const next = new Map(tools.map(tool => [tool.name, tool.execute]));
+    for (const [id, execute] of managed) {
+        if (!next.has(id) && executorById.get(id) === execute) executorById.delete(id);
+    }
+    managed = next;
+    return count;
+}
+
+export function inventory(scopeId: string) {
+    loadBuiltin();
+    const key = String(scopeId || "anonymous");
+    const describe = (cap: Capability) => {
+        if (!isActive(cap)) return null;
+        const provider = providers.get(cap);
+        const source = cap.scope === "global" ? provider?.source ?? "unknown" : cap.scope;
+        const missing = cap.scope === "builtin" && !builtinExecutors.has(cap.id);
+        return {
+            ...usage.get(cap),
+            source, providerId: provider?.providerId, device: "local",
+            state: missing ? "unavailable" : "registered",
+            authorization: "unknown",
+        } as const;
+    };
+    // v0.6.0 的注册表仅支持 list，沿用同一套来源与状态判断。
+    type LocalEntry = Pick<Capability, "id" | "name" | "kind" | "scope"> & NonNullable<ReturnType<typeof describe>>;
+    const catalog = registry as CapabilityRegistry & { inventory?: (key: string, reader: typeof describe) => LocalEntry[] };
+    if (catalog.inventory) return catalog.inventory(key, describe);
+    return registry.list(key).flatMap(cap => {
+        const status = describe(cap);
+        return status ? [{ id: cap.id, name: cap.name, kind: cap.kind, scope: cap.scope, ...status }] : [];
+    });
+}
+
+function isActive(cap: Capability) {
+    return cap.scope !== "global" || executorById.has(cap.id);
+}
 
 type BuiltinModule = {
     capability: Capability;
@@ -41,10 +121,18 @@ function loadBuiltin(): void {
                 continue;
             }
             registry.register(cap);
-            if (typeof mod.dispatch === "function") executorById.set(cap.id, mod.dispatch);
+            if (typeof mod.dispatch === "function") builtinExecutors.set(cap.id, mod.dispatch);
         } catch (e) {
             console.warn(`[capabilities] 加载 ${file} 失败：${e instanceof Error ? e.message : String(e)}`);
         }
+    }
+}
+
+export function unregisterExtension(packId: string): void {
+    for (const id of executorById.keys()) {
+        const cap = registry.resolve("", id);
+        const owner = cap && providers.get(cap);
+        if (owner?.source === "extension" && owner.providerId === packId) executorById.delete(id);
     }
 }
 
@@ -55,10 +143,12 @@ export function registerGlobal(
         description?: string;
         parameters?: Record<string, unknown>;
         execute: (args: any) => Promise<any> | any;
+        provider?: Provider;
         timeoutMs?: number;
         truncateChars?: number;
     }>,
 ): number {
+    loadBuiltin();
     let n = 0;
     for (const t of Array.isArray(tools) ? tools : []) {
         if (!t || typeof t.name !== "string" || !t.name.trim() || typeof t.execute !== "function") continue;
@@ -74,6 +164,18 @@ export function registerGlobal(
             ...(t.truncateChars ? { truncateChars: t.truncateChars } : {}),
         };
         const cap = defineCapability(input);
+        const previous = registry.resolve("", cap.name);
+        const owner = previous && providers.get(previous);
+        if (previous && isActive(previous) && (previous.scope === "builtin" ||
+            owner?.source === "extension" || t.provider?.source === "extension")) continue;
+        if (t.provider) {
+            const history = previous && usage.get(previous);
+            if (previous && isActive(previous) && history && owner?.source === t.provider.source &&
+                owner?.providerId === t.provider.providerId) {
+                usage.set(cap, history);
+            }
+            providers.set(cap, t.provider);
+        }
         registry.register(cap);
         executorById.set(id, t.execute);
         n++;
@@ -127,17 +229,18 @@ export function unregisterConnection(scopeId: string): void {
 
 export function listTools(scopeId: string, opts?: Parameters<CapabilityRegistry["list"]>[1]): any[] {
     loadBuiltin();
-    return registry.list(String(scopeId || "anonymous"), opts).map(toOpenAITool);
+    return registry.list(String(scopeId || "anonymous"), opts).filter(isActive).map(toOpenAITool);
 }
 
 export function has(scopeId: string, name: string): boolean {
     loadBuiltin();
-    return registry.has(String(scopeId || "anonymous"), name);
+    return !!resolve(scopeId, name);
 }
 
 export function resolve(scopeId: string, name: string): Capability | undefined {
     loadBuiltin();
-    return registry.resolve(String(scopeId || "anonymous"), name);
+    const cap = registry.resolve(String(scopeId || "anonymous"), name);
+    return cap && isActive(cap) ? cap : undefined;
 }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, name: string): Promise<T> {
@@ -189,7 +292,7 @@ export async function dispatch(
         // 把 args 也传进去：模型常常不用 @device: 前缀，而是把设备塞在参数里
         // （{"device": "书房"}）或直接挂在工具名前面（「书房 read_file」）。
         // 节点查询由持有全网快照的中心处理，包括来自叶子的对话。
-        if (!(name === "self_read" && String(args?.topic).toLowerCase() === "nodes")) {
+        if (name !== "mcp_recheck" && !(name === "self_read" && ["nodes", "diagnose"].includes(String(args?.topic).toLowerCase()))) {
             route = toolRouting.decide(ctx, name, args);
         }
     } catch (e) {
@@ -216,7 +319,7 @@ export async function dispatch(
     const realName = route && route.name ? route.name : name;
 
     const key = String(scopeId || "anonymous");
-    const cap = registry.resolve(key, realName);
+    const cap = resolve(key, realName);
     if (!cap) {
         const miss = route && route.note ? `[${route.note}]\n` : "";
         return { content: `${miss}未知工具：${realName}`, isError: true, capability: null };
@@ -230,10 +333,12 @@ export async function dispatch(
                 ? (a) => ctx.invokeFrontendTool(realName, a)
                 : undefined);
     } else {
-        executor = executorById.get(cap.id);
+        executor = cap.scope === "builtin" ? builtinExecutors.get(cap.id) : executorById.get(cap.id);
     }
-    if (typeof executor !== "function")
+    if (typeof executor !== "function") {
+        recordCompletion(cap, "missing_executor");
         return { content: `error: 能力 ${realName} 无可用执行器`, isError: true, capability: cap };
+    }
 
     // 点名了却没找到设备时，即使这次在本地执行成功，也必须把
     // 「没找到那台设备」一起回给模型。否则模型会以为跑的是那台机器，
@@ -243,13 +348,15 @@ export async function dispatch(
     const timeoutMs = cap.timeoutMs || DEFAULT_CAPABILITY_TIMEOUT_MS;
     try {
         const raw = await withTimeout(Promise.resolve(executor(routeArgs, ctx)), timeoutMs, realName);
-        return {
-            content: routeNote + truncateResult(serializeCapabilityResult(raw), cap.truncateChars),
-            isError: false,
-            capability: cap,
-        };
+        const content = routeNote + truncateResult(serializeCapabilityResult(raw), cap.truncateChars);
+        const failure = resultFailure(raw);
+        recordCompletion(cap, failure);
+        // isError 沿用调度层约定，业务失败单独记录。
+        return { content, isError: false, capability: cap };
     } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
+        recordCompletion(cap, /超时|timeout|ETIMEDOUT/i.test(msg) ? "timeout" :
+            /ECONNREFUSED|ECONNRESET|ENOTFOUND/.test(msg) ? "connection" : "execution");
         return {
             content: routeNote + truncateResult(`error: ${msg}`, cap.truncateChars),
             isError: true,

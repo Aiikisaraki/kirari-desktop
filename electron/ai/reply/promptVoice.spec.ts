@@ -91,12 +91,12 @@ describe("基座顺序：身份 → 声音 → 事实 → 契约", () => {
         expect(buildBasePrompt(null)).toContain(DEFAULT_PERSONA);
     });
 
-    it("自定义人格走同一个基座，且包在身份层里", () => {
+    it("自定义人格保留身份与事实约束并跳过默认话术", () => {
         const custom = "你叫小满，说话有点冲，但对熟人黏。";
         const built = buildBasePrompt(custom);
         expect(built.startsWith("【身份 · 你是谁】（主人亲手写的设定")).toBe(true);
         expect(built).toContain(custom);
-        expect(built).toContain("【说话方式");
+        expect(built).not.toContain("【说话方式");
     });
 
     it("四条分支都从基座派生（人格锚点不会漂）", () => {

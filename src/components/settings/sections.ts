@@ -139,6 +139,13 @@ export const SETTINGS_GROUPS: SettingsGroup[] = [
                 desc: "你希望她记住的事实，以及可以实时去查的远程来源。",
             },
             {
+                id: "extensions",
+                label: "扩展管理",
+                title: "扩展管理",
+                icon: "folder",
+                desc: "查看本机扩展的运行状态，管理授权和服务提供者。",
+            },
+            {
                 id: "mcp",
                 label: "工具服务",
                 title: "工具服务",

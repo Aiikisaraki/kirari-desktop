@@ -68,10 +68,11 @@ describe("扩展包 manifest 校验", () => {
         expect(m.contributions).toHaveLength(1);
     });
 
-    it("过滤掉未知权限与危险的 engine.env 键", () => {
+    it("拒绝未知权限并过滤危险的 engine.env 键", () => {
+        expect(() => parseManifest(baseManifest({ permissions: ["root-everything"] }))).toThrow();
         const m = parseManifest(
             baseManifest({
-                permissions: ["network", "root-everything"],
+                permissions: ["network"],
                 engine: {
                     runtime: "sidecar",
                     protocol: "jsonrpc-stdio@1",

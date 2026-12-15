@@ -20,7 +20,7 @@ const ID_RE = /^[a-z0-9][a-z0-9._-]{2,63}$/;
 const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 /** 服务/能力 id 用点分层：speech.tts、speech.tts.chinese 之类 */
 const CONTRIBUTION_ID_RE = /^[a-z0-9][a-z0-9._-]*$/;
-const ALLOWED_PERMISSIONS: ExtensionPermission[] = [
+export const ALLOWED_PERMISSIONS: ExtensionPermission[] = [
     "network",
     "filesystem:models",
     "filesystem:data",
@@ -165,11 +165,11 @@ export function parseManifest(raw: unknown): ExtensionManifest {
     const rawIdle = Number(e.idleTimeoutMs);
     const idleTimeoutMs = Number.isFinite(rawIdle) && rawIdle > 0 ? rawIdle : undefined;
 
-    const permissions = Array.isArray(m.permissions)
-        ? m.permissions.filter((p): p is ExtensionPermission =>
-              ALLOWED_PERMISSIONS.includes(p as ExtensionPermission),
-          )
-        : undefined;
+    if (m.permissions !== undefined && (!Array.isArray(m.permissions) ||
+        m.permissions.some(p => !ALLOWED_PERMISSIONS.includes(p as ExtensionPermission)))) {
+        throw new ExtensionManifestError("权限声明无效或包含未知权限");
+    }
+    const permissions = m.permissions as ExtensionPermission[] | undefined;
 
     const resRaw = m.resources;
     let resources: ExtensionManifest["resources"];
