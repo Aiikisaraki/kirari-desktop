@@ -8,7 +8,7 @@
 
 import * as path from "path";
 import { spawn, type ChildProcessWithoutNullStreams } from "child_process";
-import { EXTENSION_METHODS, type Contribution, type ExtensionManifest, type HostHello } from "./types";
+import { validateHello, validateCapabilityList, EXTENSION_METHODS, type Contribution, type ExtensionManifest, type HostHello } from "./types";
 import { JsonRpcClient } from "./jsonrpc";
 import type { DiscoveredExtension } from "./manifest";
 
@@ -77,8 +77,8 @@ export class ExtensionRuntime {
     /** 拉起进程并握手（并发调用只会拉一次）。 */
     async ensureStarted(): Promise<void> {
         if (this.disposed) throw new Error("扩展包已卸载");
-        if (this.isRunning) return;
         if (this.starting) return this.starting;
+        if (this.isRunning) return;
         this.starting = this.start().finally(() => {
             this.starting = null;
         });
@@ -129,11 +129,12 @@ export class ExtensionRuntime {
         });
 
         try {
-            await client.request(
+            const reply = await client.request(
                 EXTENSION_METHODS.hello,
                 this.opts.hello,
                 this.opts.startTimeoutMs ?? DEFAULT_START_TIMEOUT,
             );
+            validateHello(m, reply);
         } catch (err) {
             this.lastError = err instanceof Error ? err.message : String(err);
             client.dispose();
@@ -183,8 +184,14 @@ export class ExtensionRuntime {
         const res = await client.request<{ capabilities?: RemoteCapability[] }>(
             EXTENSION_METHODS.capabilityList,
         );
-        const list = Array.isArray(res?.capabilities) ? res.capabilities : [];
-        return list.filter((c) => c && typeof c.name === "string" && c.name.trim());
+        return validateCapabilityList(this.manifest, res);
+    }
+
+    /** 设置更新：只通知当前已启动的进程；休眠/未启动时下次握手会带上最新值。 */
+    notifySettingsChanged(settingsId: string, values: unknown): void {
+        try {
+            this.client?.notify(EXTENSION_METHODS.settingsChanged, { settingsId, values });
+        } catch { /* 进程已退出，忽略 */ }
     }
 
     /** 优雅退出：先请它自己收尾，再杀进程。 */

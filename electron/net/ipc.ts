@@ -222,11 +222,16 @@ export function setupNetIpc(getManager: () => NetManager | null): void {
             const snap = m.snapshot();
             if (!snap || snap.role !== "host") return { ok: true, role: snap?.role || "off", devices: [] };
             const devices = (snap.members || []).map((mem: any) => {
-                const caps = m.toolCapsOf(String(mem.deviceId || "")) || null;
+                const caps = mem.capabilities || m.toolCapsOf(String(mem.deviceId || "")) || null;
                 return {
                     deviceId: String(mem.deviceId || ""),
                     name: String(mem.name || mem.deviceId || ""),
                     online: !!mem.online,
+                    runtime: mem.runtime,
+                    lastSeenAt: mem.lastSeenAt,
+                    sync: mem.sync || null,
+                    stale: !!caps?.stale,
+                    capsUpdatedAt: caps && typeof caps.updatedAt === "number" ? caps.updatedAt : null,
                     environment: caps?.environment,
                     mcpServers: caps ? caps.mcpServers || [] : [],
                     skills: caps ? caps.skills || [] : [],

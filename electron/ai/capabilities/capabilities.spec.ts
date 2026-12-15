@@ -21,6 +21,21 @@ import * as caps from "./registry";
 import * as skillMd from "../skills/skillMd";
 
 describe("阶段 D · builtin 自动加载 + schema", () => {
+    it("区分插件入口与内置配置，不执行生图或暴露密钥", async () => {
+        const plugin = caps.inventory("test").find(tool => tool.name === "bili_explore");
+        expect(plugin).toMatchObject({ source: "extension", state: "unavailable" });
+        const inspect = async (ctx: Record<string, unknown>) => (await caps.dispatch("test", "self_read",
+            { topic: "capabilities" }, { isOwner: true, ...ctx })).content;
+        expect(await inspect({ searchProvider: "tavily" })).toContain("Tavily 缺少密钥");
+        expect(await inspect({ searchProvider: "searxng" })).toContain("SearXNG 缺少地址");
+        expect(await inspect({})).toContain("UAPI 支持免密钥");
+        const result = await inspect({ searchProvider: "tavily", searchKey: "private-key",
+            openai: { images: { generate() { throw Error(); } } } });
+        expect(result).toContain("模型支持情况未验证");
+        expect(result).not.toContain("private-key");
+        expect(await inspect({ isGroup: true })).not.toContain("内置工具配置");
+    });
+
     it("7 个内置能力自动加载，均为标准 function schema", () => {
         const tools = caps.listTools("local::test");
         const names = tools.map((t: any) => t.function.name).sort();
@@ -148,7 +163,8 @@ it("体检保留坏扩展和技能配置问题，隐藏原始清单", async () =
             permissions: id === "demo.two" ? ["network", "filesystem:data"] : [],
             id, name: id, version: "1.0.0", apiVersion: 1,
             engine: { runtime: "sidecar", command: "demo.js", launch: "host-node", protocol: "jsonrpc-stdio@1" },
-            contributions: [{ type: "service", id: service }],
+            contributions: [{ type: "service", id: service },
+                ...(id === "demo.two" ? [{ type: "service", id: "bili.explore" }] : [])],
         }));
         fs.writeFileSync(path.join(pack, "demo.js"), `
             require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
@@ -161,19 +177,19 @@ it("体检保留坏扩展和技能配置问题，隐藏原始清单", async () =
     const now = Date.now();
     const changes = host.changes;
     changes.update("speech.tts", true, now - 90000);
-    expect(changes.hint([{ role: "user", content: "天气" }])).toBeUndefined();
-    const fault = changes.hint(turns);
+    expect(changes.hint([{ role: "user", content: "天气" }], undefined, { audience: { isOwner: true, isGroup: false } })).toBeUndefined();
+    const fault = changes.hint(turns, undefined, { audience: { isOwner: true, isGroup: false } });
     expect(fault?.prompt.includes("异常")).toBe(true);
     changes.update("speech.tts", false, now - 10000);
     expect(fault?.consume()).toBe(false);
-    expect(changes.hint(turns)).toBeUndefined();
-    const recovery = changes.hint(turns, now + 65000);
+    expect(changes.hint(turns, undefined, { audience: { isOwner: true, isGroup: false } })).toBeUndefined();
+    const recovery = changes.hint(turns, now + 65000, { audience: { isOwner: true, isGroup: false } });
     expect(recovery?.prompt.includes("已就绪")).toBe(true);
     expect(recovery?.consume()).toBe(true);
-    expect(changes.hint(turns, now + 65000)).toBeUndefined();
+    expect(changes.hint(turns, now + 65000, { audience: { isOwner: true, isGroup: false } })).toBeUndefined();
     changes.update("speech.tts", true, now - 20000);
     changes.update("speech.tts", false, now);
-    expect(changes.hint(turns, now + 65000)).toBeUndefined();
+    expect(changes.hint(turns, now + 65000, { audience: { isOwner: true, isGroup: false } })).toBeUndefined();
     await host.startAll();
     expect(host.startupIssues).toHaveLength(3);
     expect(host.startupIssues.join()).toContain("重复声明");
@@ -182,18 +198,21 @@ it("体检保留坏扩展和技能配置问题，隐藏原始清单", async () =
     expect(host.startupIssues.join()).toContain("清单无效");
     expect(host.startupIssues.join()).not.toContain("never-print");
     const preferences = path.join(path.dirname(dir), "providers.json");
+    const speech = async () => (await host.inventory()).services.find(item => item.key === "service/speech.tts")!;
     try {
         fs.writeFileSync(preferences, "{");
+        expect((await speech()).reasons.includes("提供者配置不可读")).toEqual(true);
         expect(await host.startAll()).toEqual([]);
         expect(host.startupIssues.join().includes("providers.json")).toEqual(true);
         fs.writeFileSync(preferences, JSON.stringify({ "service/speech.tts": "demo.missing" }));
+        expect((await speech()).reasons.includes("未发现指定提供者的服务声明")).toEqual(true);
         expect(await host.startAll()).toEqual([]);
         expect(host.startupIssues.join().includes("demo.missing")).toEqual(true);
         const key = "service/speech.tts";
-        expect(await host.providerChoices()).toEqual([{ key, candidates: ["demo.one", "demo.two"], selected: "demo.missing" }]);
+        expect((await host.providerChoices()).filter(row => row.key === key)).toEqual([{ key, candidates: ["demo.one", "demo.two"], selected: "demo.missing" }]);
         await expect(host.chooseProvider(key, "fake")).rejects.toThrow();
         await host.chooseProvider(key, "");
-        expect((await host.providerChoices())[0].selected).toBe("");
+        expect((await host.providerChoices()).find(row => row.key === key)?.selected).toBe("");
         await host.chooseProvider(key, "demo.two");
         expect(JSON.parse(fs.readFileSync(preferences, "utf8"))).toEqual({ [key]: "demo.two" });
         const grants = path.join(path.dirname(dir), "grants.json");
@@ -208,13 +227,15 @@ it("体检保留坏扩展和技能配置问题，隐藏原始清单", async () =
         await host.setPermission("demo.two", "filesystem:data", true);
         const chosen = await host.startAll();
         expect(chosen.map(item => item.packId)).toEqual(["demo.two"]);
-        expect(host.services.list().map(item => item.packId)).toEqual(["demo.two"]);
+        expect([...new Set(host.services.list().map(item => item.packId))]).toEqual(["demo.two"]);
         const report = await host.inventory();
         expect(report.packs.find(p => p.id === "demo.two")?.state).toBe("运行中");
         expect(report.packs.find(p => p.id === "demo.one")?.reasons.join()).toContain("已指定 demo.two");
         expect(JSON.stringify(report)).not.toContain("never-print");
         const { setExtensionHost } = await import("../../extensions/host");
         setExtensionHost(host);
+        const bili = () => caps.inventory("test").find(tool => tool.name === "bili_explore");
+        expect(bili()).toMatchObject({ source: "extension", state: "registered", providerId: "demo.two" });
         const inspectEnvironment = async (isOwner: boolean, isGroup: boolean) =>
             (await caps.dispatch("test", "self_read", { topic: "environment" }, { isOwner, isGroup })).content;
         expect(await inspectEnvironment(true, false)).toContain("锁屏");
@@ -223,14 +244,22 @@ it("体检保留坏扩展和技能配置问题，隐藏原始清单", async () =
         const inspectPack = async (ctx = { isOwner: true, isGroup: false }) =>
             (await caps.dispatch("test", "self_read", { topic: "extensions" }, ctx)).content;
         expect(await inspectPack()).toContain("运行中");
+        expect((await inspectPack()).includes('当前提供者 "demo.two"')).toEqual(true);
         for (const ctx of [{ isOwner: true, isGroup: true }, { isOwner: false, isGroup: false }]) {
             expect(await inspectPack(ctx)).not.toContain("demo.two");
         }
+        fs.writeFileSync(preferences, JSON.stringify({ "service/speech.tts": "demo.one" }));
+        const mismatch = await speech();
+        expect([mismatch.selected, mismatch.provider]).toEqual(["demo.one", "demo.two"]);
+        fs.writeFileSync(preferences, JSON.stringify({ "service/speech.tts": "demo.two" }));
         const before = host.services.get<{ test(): Promise<unknown> }>("speech.tts");
+        expect(await speech()).toEqual({ key: "service/speech.tts", provider: "demo.two", selected: "demo.two", state: "running", reasons: [] });
         await host.controlPack("demo.two", "restart");
         await expect(before!.test()).rejects.toThrow();
         await host.controlPack("demo.two", "stop");
         expect(host.services.has("speech.tts")).toBe(false);
+        expect((await speech()).state).toEqual("unbound");
+        expect(bili()?.state).toBe("unavailable");
         expect(await inspectPack()).toContain("上次：运行中");
         await expect(host.controlPack("demo.one", "start")).rejects.toThrow();
         await host.controlPack("demo.two", "start");

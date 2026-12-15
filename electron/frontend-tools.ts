@@ -1,3 +1,4 @@
+import { validSkillTool } from "./ai/skills/toolValidation";
 import { fetchWithTimeout } from "./http";
 
 /**
@@ -331,6 +332,7 @@ export function setSkills(list: SkillConfig[]): void {
     skills.set(s.id, s);
     if (s.enabled && Array.isArray(s.tools)) {
       for (const t of s.tools) {
+        if (!validSkillTool(t)) continue;
         const fnName = toFrontendName(`skill_${s.name}_${t.name}`);
         skillTools.set(fnName, {
           source: "skill",
@@ -424,7 +426,7 @@ export async function executeTool(frontendName: string, args: Record<string, unk
           body: method === "GET" ? undefined : JSON.stringify(args || {}),
         }, 30000);
         const text = await resp.text();
-        return text || `HTTP ${resp.status}`;
+        return resp.ok ? (text || `HTTP ${resp.status}`) : `HTTP ${resp.status}`;
       }
     }
     return `无法执行工具：${frontendName}`;

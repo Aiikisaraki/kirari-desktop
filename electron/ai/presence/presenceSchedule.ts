@@ -34,6 +34,7 @@ import { LOCAL_UID, getSetting, setSetting } from "../db/storage";
 // 与核心版 src/services/presence/presenceSchedule.js 对称，改一边必须同步另一边。
 import * as proactive from "./proactive";
 import type { ProactiveLedger, ProactiveTiming } from "./proactive";
+import { OWNER_PRIVATE } from "./presencePolicy";
 
 const PRESENCE_JOB_ID = "presence:tick";
 /** 扫描兜底间隔：即使状态档丢了（重置），最迟也按这个间隔重跑一次 tick。 */
@@ -68,9 +69,26 @@ export function setFocusProvider(p: () => boolean): void {
     focusProvider = p;
 }
 
+/** 设备是否处于专注/锁屏/休眠（主进程注入环境事件状态）。 */
+let quietProvider: () => boolean = () => false;
+
+export function setQuietProvider(p: () => boolean): void {
+    quietProvider = p;
+}
+
 /** 配置（第二版可以进设置页；先给合理默认 + 专注模式开关）。 */
 export function presenceConfig(): PresenceConfig {
     return { ...DEFAULT_PRESENCE_CONFIG, focus: focusProvider() };
+}
+
+/** 统一策略所需的当前静默/专注状态（runner 与调度共用）。 */
+export function presenceDecisionContext(now: number = Date.now()): {
+    enabled: boolean;
+    focus: boolean;
+    inQuietHours: boolean;
+} {
+    const cfg = presenceConfig();
+    return { enabled: cfg.enabled !== false, focus: cfg.focus === true, inQuietHours: inQuietHours(cfg, now) };
 }
 
 /**
@@ -125,7 +143,9 @@ export async function tickPresence(now = Date.now()): Promise<{ fired: boolean; 
     const state = loadOrInitPresenceState(now);
     const cfg = presenceConfig();
     const materials = await briefMaterials();
-    const plan = planOutreach({ state, cfg, now, materials });
+    const plan = planOutreach({
+        state, cfg, now, materials, audience: OWNER_PRIVATE, deviceQuiet: quietProvider(),
+    });
 
     if (!plan.fire) {
         // 没到点/安静时段/没素材：状态（观察账本可能更新过）落盘。
@@ -213,6 +233,8 @@ export async function tickProactive(
         today,
         inQuietHours: inQuietHours(cfg, now),
         focus: cfg.focus,
+        audience: OWNER_PRIVATE,
+        deviceQuiet: quietProvider(),
         now,
         chance: opts.chance === undefined ? 0.35 : opts.chance,
     });
@@ -222,7 +244,9 @@ export async function tickProactive(
 
     // 用和 presence tick 同一套素材/目标机制，只把「授权段」换成关系时机的措辞。
     const materials = await briefMaterials();
-    const plan = planOutreach({ state, cfg, now, materials });
+    const plan = planOutreach({
+        state, cfg, now, materials, audience: OWNER_PRIVATE, deviceQuiet: quietProvider(),
+    });
     const basePrompt = buildOutreachPrompt({ goal: plan.goal, goals: plan.goals, state: plan.state, now, cfg });
     const hours = Math.round(Math.max(0, now - (state.lastUserAt || now)) / 3600000);
     const permission = proactive.buildPermissionBlock({
@@ -269,6 +293,8 @@ export async function proactiveWithTiming(
         today,
         inQuietHours: inQuietHours(cfg, now),
         focus: cfg.focus,
+        audience: OWNER_PRIVATE,
+        deviceQuiet: quietProvider(),
         now,
         chance: opts && opts.chance !== undefined ? opts.chance : 0.35,
     });

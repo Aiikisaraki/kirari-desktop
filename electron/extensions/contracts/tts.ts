@@ -52,6 +52,37 @@ export interface TtsRequest {
 export interface TtsService {
     listVoices(): Promise<VoiceInfo[]>;
     synthesize(req: TtsRequest): Promise<VoiceAudio>;
+    /** 流式合成：把模型流式文本片段按句送入，凑齐一句就返回一块音频；final=true 收尾。 */
+    streamChunk?(req: TtsStreamRequest): Promise<TtsStreamResult>;
+    cancelStream?(streamId: string): Promise<boolean>;
+}
+
+/** 流式合成的一小块音频。dataUrl 可直接播放。 */
+export interface TtsStreamChunk {
+    seq: number;
+    text: string;
+    dataUrl: string;
+    format: AudioFormat;
+    durationMs: number;
+    sampleRate?: number;
+}
+
+export interface TtsStreamRequest {
+    streamId?: string;
+    text?: string;
+    final?: boolean;
+    voiceId?: string;
+    format?: AudioFormat;
+    sampleRate?: number;
+    speed?: number;
+}
+
+export interface TtsStreamResult {
+    streamId: string;
+    chunks: TtsStreamChunk[];
+    complete: boolean;
+    durationMs: number;
+    buffered?: number;
 }
 
 /** 服务 id 是契约的一部分，改名等于破坏兼容。 */

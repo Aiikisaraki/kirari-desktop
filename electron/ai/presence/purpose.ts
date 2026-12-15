@@ -20,6 +20,7 @@ import type {
     PurposeAction,
 } from "./types";
 import { NEED_KEYS } from "./types";
+import { decideOutreach, type Audience } from "./presencePolicy";
 
 // ── 时间工具 ─────────────────────────────────────────────────────────
 
@@ -411,6 +412,12 @@ export function planOutreach(input: {
     materials: Material[];
     personaText?: string;
     rng?: () => number;
+    /** 目标会话身份：只允许已确认的主人私聊 */
+    audience: Audience;
+    deviceQuiet?: boolean;
+    ownerQuiet?: boolean;
+    moodQuiet?: boolean;
+    careBlocked?: boolean | string;
 }): OutreachPlan {
     const { cfg, now } = input;
     const rng = input.rng ?? Math.random;
@@ -424,8 +431,18 @@ export function planOutreach(input: {
     const hold = (reason: string, nextAt: number): OutreachPlan => ({ ...base, fire: false, reason, nextAt });
 
     if (!cfg.enabled) return hold("开关关着", state.nextFireAt);
-    if (cfg.focus) return hold("专注模式（不主动打扰）", state.nextFireAt);
-    if (inQuietHours(cfg, now)) return hold("安静时段", state.nextFireAt);
+    const gate = decideOutreach({
+        event: { source: "presence", kind: "presence-tick", privacy: "owner-private" },
+        audience: input.audience,
+        enabled: true,
+        focus: cfg.focus,
+        inQuietHours: inQuietHours(cfg, now),
+        deviceQuiet: input.deviceQuiet === true,
+        ownerQuiet: input.ownerQuiet === true,
+        moodQuiet: input.moodQuiet === true,
+        careBlocked: input.careBlocked,
+    });
+    if (!gate.allowed) return hold(gate.reason, state.nextFireAt);
 
     // 跨天重置每日计数（用本地日期，不能用 UTC）
     const today = localDateKey(now);

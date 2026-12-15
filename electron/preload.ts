@@ -230,9 +230,12 @@ contextBridge.exposeInMainWorld("careApi", { personaSuggestion: (persona: string
 contextBridge.exposeInMainWorld("extApi", {
   control: (id: string, action: string) => ipcRenderer.invoke("ext:control", id, action),
   inventory: () => ipcRenderer.invoke("ext:inventory"),
+  resources: (input: unknown) => ipcRenderer.invoke("ext:resources", input),
   permissions: (id?: string, permission?: string, allow?: boolean) =>
     ipcRenderer.invoke("ext:permissions", id, permission, allow),
   providers: (key?: string, id?: string) => ipcRenderer.invoke("ext:providers", key, id),
+  settings: (packId?: string, id?: string, values?: unknown) =>
+    ipcRenderer.invoke("ext:settings", packId, id, values),
   listInstalledPacks: (): Promise<{ ok: boolean; packs?: unknown[] }> =>
     ipcRenderer.invoke("ext:installed"),
   voiceListLibs: (): Promise<{ ok: boolean; libs?: unknown[]; error?: string }> =>
@@ -257,4 +260,3 @@ contextBridge.exposeInMainWorld("presenceApi", {
     ipcRenderer.on("presence:focus-changed", (_event, on: boolean) => cb(on));
   },
 });
-

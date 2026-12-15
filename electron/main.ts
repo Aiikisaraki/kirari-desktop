@@ -26,6 +26,7 @@ import * as scheduledJobsService from "./ai/services/scheduledJobsService";
 import * as briefSchedule from "./ai/services/briefSchedule";
 import * as workspaceTask from "./ai/services/workspaceTask";
 import * as presenceSchedule from "./ai/presence/presenceSchedule";
+import { decideOutreach } from "./ai/presence/presencePolicy";
 import { summarizePresence, loadOrInitPresenceState } from "./ai/presence/presenceIO";
 import * as aiToolRouting from "./ai/services/toolRouting";
 import * as aiCapabilities from "./ai/capabilities/registry";
@@ -52,6 +53,7 @@ import { initAppLogger, getLogPath, isDebugMode } from "./app-logger";
 // 数据根（~/.kirari）：解析、布局、一次性迁移。与核心版 src/kirariHome.js 同一份规范。
 import { resolveHome, homePaths, homePath, setHomeRoot, migrateLegacyHome } from "./kirari-home";
 import * as standardMcp from "./mcp/standardMcp";
+import { importedMcpServers } from "./extensions/resourceLibrary";
 import { LocalKnowledge } from "../src/knowledge/localKnowledge";
 
 // ───────────── 数据根（~/.kirari）：必须在任何模块读 userData 之前执行 ─────────────
@@ -418,6 +420,36 @@ function migrateLegacyMcp(): { ran: boolean; reason: string; imported: number } 
   return { ran: true, reason: "migrated", imported };
 }
 
+/** 读取用户原生的标准 mcp.json（不含导入副本）。 */
+function readNativeMcpServers(): frontendTools.McpServerConfig[] {
+  try {
+    const read = standardMcp.readStandardFile(mcpConfigPath());
+    const servers = read.servers;
+    if (read.dropped.length) {
+      console.warn(`[mcp] mcp.json 里有 ${read.dropped.length} 个条目缺 command/url 被跳过：${read.dropped.join(", ")}`);
+    }
+    return servers;
+  } catch (e) {
+    // 坏文件必须显式报出来：静默当空会让用户下次保存时把配置整体覆盖掉
+    console.error(`[mcp] 读取 mcp.json 失败，本次不加载 MCP server：`, e);
+    return [];
+  }
+}
+
+/**
+ * 实际运行时使用的 MCP 服务：原生 mcp.json + 已明确启用的导入副本。
+ * 导入副本保存在 imported-resources.json，不写回 mcp.json。
+ */
+function effectiveMcpServers(native: frontendTools.McpServerConfig[]): frontendTools.McpServerConfig[] {
+  try {
+    const imported = importedMcpServers(homePaths().home, native.map((server) => server.name));
+    return [...native, ...imported];
+  } catch (e) {
+    console.error("[mcp] 读取导入 MCP 配置失败，本次仅加载原生配置：", e instanceof Error ? e.message : String(e));
+    return [...native];
+  }
+}
+
 // 初始化前端托管工具：从 ~/.kirari 读取用户配置的 MCP server 与 skill，
 // 失败/缺失时回退到内置示例 skill，保证开箱即用地把工具注册给后端。
 export function initFrontendTools(): void {
@@ -426,17 +458,8 @@ export function initFrontendTools(): void {
     console.log(`[mcp] 旧配置已迁移到标准 mcp.json：导入 ${mig.imported} 个 server`);
   }
 
-  let mcpServers: frontendTools.McpServerConfig[] = [];
-  try {
-    const read = standardMcp.readStandardFile(mcpConfigPath());
-    mcpServers = read.servers;
-    if (read.dropped.length) {
-      console.warn(`[mcp] mcp.json 里有 ${read.dropped.length} 个条目缺 command/url 被跳过：${read.dropped.join(", ")}`);
-    }
-  } catch (e) {
-    // 坏文件必须显式报出来：静默当空会让用户下次保存时把配置整体覆盖掉
-    console.error(`[mcp] 读取 mcp.json 失败，本次不加载 MCP server：`, e);
-  }
+  const nativeMcp = readNativeMcpServers();
+  const mcpServers = effectiveMcpServers(nativeMcp);
 
   const skills = loadJsonFile<frontendTools.SkillConfig[]>(skillsConfigPath(), DEFAULT_SKILLS);
   frontendTools.setMcpServers(mcpServers);
@@ -445,7 +468,7 @@ export function initFrontendTools(): void {
   const initialCfg = readModelConfigFile();
   frontendTools.setBasePersona(initialCfg.basePersona || "");
   console.log(
-    `[frontend-tools] 已加载 MCP server ${mcpServers.length} 个、skill ${skills.filter((s) => s.enabled).length} 个（启用）、基础人格${initialCfg.basePersona ? "（自定义）" : "（预设）"}`,
+    `[frontend-tools] 已加载 MCP server ${mcpServers.length} 个（含导入 ${mcpServers.length - nativeMcp.length} 个）、skill ${skills.filter((s) => s.enabled).length} 个（启用）、基础人格${initialCfg.basePersona ? "（自定义）" : "（预设）"}`,
   );
 }
 
@@ -461,13 +484,14 @@ function saveJsonFile(p: string, data: unknown): void {
 }
 
 ipcMain.handle("mcp:list", (): frontendTools.McpServerConfig[] => {
-  return frontendTools.getMcpServers();
+  return readNativeMcpServers();
 });
 
 ipcMain.handle("mcp:save", (_e, list: frontendTools.McpServerConfig[]): { ok: boolean } => {
   // 写标准格式，保留文件里已有的其他顶层键；内部仍用 list 的数组结构
   standardMcp.writeStandardFile(mcpConfigPath(), list);
-  frontendTools.setMcpServers(list);
+  // 导入副本不写进 mcp.json；保存原生配置后重新合并，避免覆盖已启用的导入副本。
+  frontendTools.setMcpServers(effectiveMcpServers(list));
   reRegisterFrontendTools();
   return { ok: true };
 });
@@ -538,8 +562,8 @@ ipcMain.handle("voice:lib-remove", async (_e, libId: string) => {
   if (typeof libId !== "string" || !libId.trim()) return { ok: false, error: "缺少 libId" };
   return voiceLibrary.removeVoiceLib(libId.trim());
 });
-ipcMain.handle("voice:download-progress", () => voiceLibrary.getVoiceDownloadProgress());
-ipcMain.handle("voice:download-cancel", (_e, libId: string) => voiceLibrary.cancelVoiceDownload(libId));
+ipcMain.handle("voice:download-progress", async () => ({ progress: await voiceLibrary.getVoiceDownloadProgress() }));
+ipcMain.handle("voice:download-cancel", async (_e, libId: string) => await voiceLibrary.cancelVoiceDownload(libId));
 ipcMain.handle("voice:open-folder", async () => {
   try {
     return { ok: await voiceLibrary.openVoicesFolder() };
@@ -609,6 +633,21 @@ ipcMain.handle("care:settings", (event, input) => {
   return input === undefined ? care.read() : care.save(input);
 });
 
+ipcMain.handle("ext:resources", async (event, input) => {
+  if (event.sender !== settingsWindow?.webContents) throw new Error("仅设置窗口可管理资源");
+  const host = getExtensionHost();
+  if (!host) throw new Error("扩展宿主尚未就绪");
+  const { manageResources } = await import("./extensions/resourceLibrary");
+  const before = JSON.stringify(frontendTools.getMcpServers());
+  const result = manageResources(homePaths().extensions, await host.scan(), input);
+  const next = effectiveMcpServers(readNativeMcpServers());
+  if (JSON.stringify(next) !== before) {
+    frontendTools.setMcpServers(next);
+    reRegisterFrontendTools();
+  }
+  return result;
+});
+
 ipcMain.handle("ext:inventory", async event => {
   if (event.sender !== settingsWindow?.webContents) throw new Error("仅设置窗口可查看扩展详情");
   const host = getExtensionHost();
@@ -632,6 +671,16 @@ ipcMain.handle("ext:providers", async (event, key?: string, id?: string) => {
   if (!host) throw new Error("扩展宿主尚未就绪");
   if (key !== undefined && id !== undefined) await host.chooseProvider(key, id);
   return { rows: await host.providerChoices(), issues: host.startupIssues };
+});
+
+ipcMain.handle("ext:settings", async (event, packId?: string, id?: string, values?: unknown) => {
+  if (event.sender !== settingsWindow?.webContents) throw new Error("仅设置窗口可管理扩展设置");
+  const host = getExtensionHost();
+  if (!host) throw new Error("扩展宿主尚未就绪");
+  if (packId !== undefined && id !== undefined && values !== undefined) {
+    await host.setSettings(packId, id, values);
+  }
+  return host.settingsChoices();
 });
 
 ipcMain.handle("ext:installed", async () => {
@@ -2815,6 +2864,7 @@ app.whenReady().then(async () => {
         console.log(`[net] 收到主机下发的配置：${Object.keys(frame.patch).join("、")}`);
       } catch (e) {
         console.warn("[net] 写入主机下发配置失败:", (e as Error)?.message || e);
+        throw e;
       }
     },
     // 叶子侧：主机点名要本机跑一次工具（阶段 5）。
@@ -3235,12 +3285,18 @@ app.whenReady().then(async () => {
     return rows.map(row => ({ role: row.role as import("./ai/db/storage").StoredMessage["role"], content: row.content, timestamp: row.timestamp }));
   });
   presenceSchedule.setPresenceRunner(async ({ prompt }) => {
-    if (environment.quiet) return false;
-    const revision = environment.revision;
+    const now = Date.now();
     const chat = chatSessionService;
     const sessionId = chat?.getSessionId() || "";
     // Read private history only from the currently initialized owner-local chat.
     const isOwnerLocal = !!sessionId && isOwnerLocalSession(sessionId);
+    const audience = { isOwner: isOwnerLocal, isGroup: false };
+    const revision = environment.revision;
+    const initialVerdict = decideOutreach({
+      event: { source: "presence", kind: "presence-runner", privacy: "owner-private" },
+      audience, ...presenceSchedule.presenceDecisionContext(now), deviceQuiet: environment.quiet,
+    });
+    if (!initialVerdict.allowed) return false;
     const recentTurns = isOwnerLocal
       ? await proactiveContextProvider.loadRecentTurns({
           sessionId,
@@ -3268,19 +3324,38 @@ app.whenReady().then(async () => {
           ? await (await import("./ai/services/memory")).ownerProfile()
           : [];
       const decision = care.decide(history, Date.now(), profile);
-      if (decision.blocked) return false;
       const signal = environment.ownerSignal(history.map(row => ({ role: row.role, at: row.timestamp, content: row.content })));
-      if (signal === "quiet") return false;
+      const careBlocked = decision.blocked ? (decision.state.reason || true) : false;
+      const preMoodVerdict = decideOutreach({
+        event: { source: "presence", kind: "presence-runner", privacy: "owner-private" },
+        audience, ...presenceSchedule.presenceDecisionContext(Date.now()),
+        deviceQuiet: environment.quiet,
+        ownerQuiet: signal === "quiet",
+        careBlocked,
+      });
+      if (!preMoodVerdict.allowed) return false;
       const analysis = analysisModel(decision.state.analysisModel) || ctx;
       const mood = decision.state.gentle && decision.state.semanticMood
           ? decision.cachedMood || await judgeMood(analysis, history) : "";
-      if (mood === "quiet") return false;
+      const hintContext = {
+        audience, ...presenceSchedule.presenceDecisionContext(Date.now()),
+        deviceQuiet: environment.quiet,
+        ownerQuiet: signal === "quiet",
+        moodQuiet: mood === "quiet",
+        careBlocked,
+      };
+      const verdict = decideOutreach({
+        event: { source: "presence", kind: "presence-runner", privacy: "owner-private" },
+        ...hintContext,
+      });
+      if (!verdict.allowed) return false;
       const tone = decision.state.gentle && (mood === "gentle" || (mood !== "resolved" && signal === "gentle")) ? "\n主人近期可能有压力。尊重原话，语气轻一些，不追问、不诊断，允许保持安静。" : "";
       const inferred = tone ? "" : await decision.infer(
           evidence => judgeFollowUp(analysis, evidence),
           (await import("./ai/services/memory")).isSensitive,
       );
-      const extensionHint = !inferred && decision.state.events && !decision.prompt && !tone && isOwnerLocal ? environment.hint(recentTurns) : undefined;
+      const extensionHint = !inferred && decision.state.events && !decision.prompt && !tone && isOwnerLocal
+          ? environment.hint(recentTurns, Date.now(), hintContext) : undefined;
       const parentSessionId = isOwnerLocal ? sessionId : undefined;
       const contextSessionId = parentSessionId || `presence:${LOCAL_UID}`;
       const conversationContext = createProactiveConversationContext({
@@ -3312,6 +3387,16 @@ app.whenReady().then(async () => {
       // 带情绪标签 wave（打招呼/主动搭话），表现层先播 wave 再说话
       const fresh = await loadHistory(6);
       if (revision !== environment.revision || (chat?.getSessionId() || "") !== sessionId) return false;
+      const freshSignal = environment.ownerSignal(fresh.map(row => ({ role: row.role, at: row.timestamp, content: row.content })));
+      const finalVerdict = decideOutreach({
+        event: { source: "presence", kind: "presence-delivery", privacy: "owner-private" },
+        audience, ...presenceSchedule.presenceDecisionContext(Date.now()),
+        deviceQuiet: environment.quiet,
+        ownerQuiet: freshSignal === "quiet",
+        moodQuiet: mood === "quiet",
+        careBlocked: decision.blocked ? (decision.state.reason || true) : false,
+      });
+      if (!finalVerdict.allowed) return false;
       return decision.deliver(fresh, () => ensureChatSessionService().injectProactiveMessage(speech, "wave"));
     } catch (e) {
       console.warn("[presence] 主动搭话生成失败:", e instanceof Error ? e.message : e);
@@ -3326,6 +3411,7 @@ app.whenReady().then(async () => {
       return false;
     }
   });
+  presenceSchedule.setQuietProvider(() => environment.quiet);
   presenceSchedule.ensureJob();
   // 阶段 F：工作空间定期任务。到点后由她带完整工具集自动执行，产出写进
   // ~/KirariWorkspace/<taskId>/。三件事要注入：

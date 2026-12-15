@@ -1,3 +1,4 @@
+import { inspectToolConfig } from "../../tools";
 // 内置能力：self_read —— Kirari 的通用自我查询接口（与核心版对称）。
 import { defineCapability, type Capability } from "kirari-agent";
 import * as selfOps from "../../services/selfOps";
@@ -39,6 +40,7 @@ const capability: Capability = defineCapability({
 
 async function dispatch(args: any, ctx: any = {}): Promise<string> {
     return selfOps.readForTool(args?.topic, {
+        toolConfig: inspectToolConfig(ctx),
         sessionId: ctx.sessionId,
         uid: ctx.uid,
         capScope: ctx.capScope,

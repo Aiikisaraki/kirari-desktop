@@ -184,14 +184,14 @@ describe("素材与目标假设", () => {
         const now = at(14);
         const materials = [chatMaterial(now, "我今天好累，加班到十点")];
         const state = readyState(now);
-        const plan = planOutreach({ state, cfg, now, materials, rng: () => 0.5 });
+        const plan = planOutreach({ audience: { isOwner: true, isGroup: false }, state, cfg, now, materials, rng: () => 0.5 });
         expect(plan.fire).toBe(true);
         // 走过一轮：她说 → 主人回「不要，没空」
         const sent = commitOutreach(state, { goal: plan.goal, now, kind: "sent", cfg, rng: () => 0.5 });
         const withReply = recordUserTurn(sent, "不要，没空", now + 60_000);
         const after = reconcileReplies(withReply, plan.goal!.id, "不要，没空", now + 60_000);
         // 下一枪：同一条素材还在窗口里，但已被拉黑，不应再出发
-        const next = planOutreach({
+        const next = planOutreach({ audience: { isOwner: true, isGroup: false },
             state: { ...after, lastUserAt: now - 5 * 3600_000, nextFireAt: now - 1000 },
             cfg,
             now: now + 4 * 3600_000,
@@ -204,7 +204,7 @@ describe("素材与目标假设", () => {
         const now = at(14);
         const state = { ...readyState(now), lastUserAt: now - 48 * 3600_000 };
         const materials = [chatMaterial(now, "我今天好累")];
-        const first = planOutreach({ state, cfg, now, materials, rng: () => 0.5 });
+        const first = planOutreach({ audience: { isOwner: true, isGroup: false }, state, cfg, now, materials, rng: () => 0.5 });
         const after = commitOutreach(state, { goal: first.goal, now, kind: "sent", cfg, rng: () => 0.5 });
         // 写回的是衰减基线，不该高于「有效驱动」
         expect(after.drives.connect).toBeLessThanOrEqual(effectiveDrives(state, now).connect + 0.001);
@@ -226,10 +226,10 @@ describe("主动搭话的闸门", () => {
         const materials = [chatMaterial(now, "我今天好累")];
         const base = readyState(now);
 
-        expect(planOutreach({ state: base, cfg: { ...cfg, focus: true }, now, materials }).reason).toContain("专注");
-        expect(planOutreach({ state: base, cfg: { ...cfg, quietStart: "13:00", quietEnd: "18:00" }, now, materials }).reason).toContain("安静");
+        expect(planOutreach({ audience: { isOwner: true, isGroup: false }, state: base, cfg: { ...cfg, focus: true }, now, materials }).reason).toContain("专注");
+        expect(planOutreach({ audience: { isOwner: true, isGroup: false }, state: base, cfg: { ...cfg, quietStart: "13:00", quietEnd: "18:00" }, now, materials }).reason).toContain("安静");
         expect(
-            planOutreach({
+            planOutreach({ audience: { isOwner: true, isGroup: false },
                 state: { ...base, outreachToday: 4 },
                 cfg,
                 now,
@@ -237,7 +237,7 @@ describe("主动搭话的闸门", () => {
             }).reason,
         ).toContain("已经主动说过");
         expect(
-            planOutreach({
+            planOutreach({ audience: { isOwner: true, isGroup: false },
                 state: { ...base, lastUserAt: now - 60_000 },
                 cfg,
                 now,
@@ -248,7 +248,7 @@ describe("主动搭话的闸门", () => {
 
     it("到点且有素材 → 出发，并给出目标", () => {
         const now = at(14);
-        const plan = planOutreach({ state: readyState(now), cfg, now, materials: [chatMaterial(now, "我今天好累，加班到十点")], rng: () => 0.5 });
+        const plan = planOutreach({ audience: { isOwner: true, isGroup: false }, state: readyState(now), cfg, now, materials: [chatMaterial(now, "我今天好累，加班到十点")], rng: () => 0.5 });
         expect(plan.fire).toBe(true);
         expect(plan.goal).not.toBeNull();
         expect(plan.goal?.need).toBe("care");
@@ -258,7 +258,7 @@ describe("主动搭话的闸门", () => {
 
     it("手里没有素材、也没有惦记的事 → 不硬找话", () => {
         const now = at(14);
-        const plan = planOutreach({ state: readyState(now), cfg, now, materials: [] });
+        const plan = planOutreach({ audience: { isOwner: true, isGroup: false }, state: readyState(now), cfg, now, materials: [] });
         expect(plan.fire).toBe(false);
         expect(plan.reason).toContain("不硬找话");
     });
@@ -266,7 +266,7 @@ describe("主动搭话的闸门", () => {
     it("素材是时间本身（time）不算「有事可说」", () => {
         const now = at(14);
         const timeOnly: Material = { id: "t", source: "time", text: "现在是下午两点", at: now };
-        const plan = planOutreach({ state: readyState(now), cfg, now, materials: [timeOnly] });
+        const plan = planOutreach({ audience: { isOwner: true, isGroup: false }, state: readyState(now), cfg, now, materials: [timeOnly] });
         expect(plan.fire).toBe(false);
     });
 
@@ -274,10 +274,10 @@ describe("主动搭话的闸门", () => {
         const now = at(14);
         const state = readyState(now);
         const materials = [chatMaterial(now, "我今天好累")];
-        const first = planOutreach({ state, cfg, now, materials, rng: () => 0.5 });
+        const first = planOutreach({ audience: { isOwner: true, isGroup: false }, state, cfg, now, materials, rng: () => 0.5 });
         expect(first.fire).toBe(true);
         const after = commitOutreach(state, { goal: first.goal, now, kind: "sent", cfg, rng: () => 0.5 });
-        const second = planOutreach({ state: after, cfg: { ...cfg, gapMinMs: 0, gapMaxMs: 0 }, now: now + 1000, materials });
+        const second = planOutreach({ audience: { isOwner: true, isGroup: false }, state: after, cfg: { ...cfg, gapMinMs: 0, gapMaxMs: 0 }, now: now + 1000, materials });
         // 同一条素材还在窗口里，但因为刚说过，目标分被打折；要么 hold，要么换了目标
         if (second.fire) expect(second.goal?.id).not.toBe(first.goal?.id);
     });
@@ -287,7 +287,7 @@ describe("记账", () => {
     it("说成之后：计数 +1、对应驱动回落、下一枪排到未来", () => {
         const now = at(14);
         const state = readyState(now);
-        const plan = planOutreach({ state, cfg, now, materials: [chatMaterial(now, "我今天好累")], rng: () => 0.5 });
+        const plan = planOutreach({ audience: { isOwner: true, isGroup: false }, state, cfg, now, materials: [chatMaterial(now, "我今天好累")], rng: () => 0.5 });
         const before = effectiveDrives(state, now).care;
         const after = commitOutreach(state, { goal: plan.goal, now, kind: "sent", cfg, rng: () => 0.5 });
         expect(after.outreachToday).toBe(1);
@@ -299,7 +299,7 @@ describe("记账", () => {
     it("失败会按 retryMs 重试，重试到上限后回到正常间隔", () => {
         const now = at(14);
         const state = readyState(now);
-        const plan = planOutreach({ state, cfg, now, materials: [chatMaterial(now, "我今天好累")], rng: () => 0.5 });
+        const plan = planOutreach({ audience: { isOwner: true, isGroup: false }, state, cfg, now, materials: [chatMaterial(now, "我今天好累")], rng: () => 0.5 });
         const retry = commitOutreach(state, { goal: plan.goal, now, kind: "failed", cfg, rng: () => 0.5 });
         expect(retry.nextFireAt).toBe(now + cfg.retryMs);
         // 把尝试次数顶到上限
@@ -311,7 +311,7 @@ describe("记账", () => {
     it("沉默只让驱动轻微回落，不算失败", () => {
         const now = at(14);
         const state = readyState(now);
-        const plan = planOutreach({ state, cfg, now, materials: [chatMaterial(now, "我今天好累")], rng: () => 0.5 });
+        const plan = planOutreach({ audience: { isOwner: true, isGroup: false }, state, cfg, now, materials: [chatMaterial(now, "我今天好累")], rng: () => 0.5 });
         const silent = commitOutreach(state, { goal: plan.goal, now, kind: "silent", cfg, rng: () => 0.5 });
         expect(silent.outreachToday).toBe(0);
         expect(silent.drives.care).toBeLessThan(effectiveDrives(state, now).care);
@@ -349,7 +349,7 @@ describe("记账", () => {
 describe("提示词与注入块", () => {
     it("主动搭话提示词给出候选方向、允许 SKIP、禁止提机制", () => {
         const now = at(14);
-        const plan = planOutreach({ state: readyState(now), cfg, now, materials: [chatMaterial(now, "我今天好累")], rng: () => 0.5 });
+        const plan = planOutreach({ audience: { isOwner: true, isGroup: false }, state: readyState(now), cfg, now, materials: [chatMaterial(now, "我今天好累")], rng: () => 0.5 });
         const prompt = buildOutreachPrompt({ goal: plan.goal, goals: plan.goals, state: plan.state, now, cfg });
         expect(prompt).toContain("主动找主人说一句话");
         expect(prompt).toContain("SKIP");
@@ -401,7 +401,7 @@ describe("提示词与注入块", () => {
     it("pickGoal 跳过被拒绝的目标", () => {
         const now = at(14);
         const state = readyState(now);
-        const plan = planOutreach({ state, cfg, now, materials: [chatMaterial(now, "我今天好累")], rng: () => 0.5 });
+        const plan = planOutreach({ audience: { isOwner: true, isGroup: false }, state, cfg, now, materials: [chatMaterial(now, "我今天好累")], rng: () => 0.5 });
         const rejected = { ...plan.goal!, status: "rejected" as const };
         expect(pickGoal([rejected], state, now)).toBeNull();
     });
@@ -413,7 +413,7 @@ describe("提示词与注入块", () => {
             chatMaterial(now, "我今天好累"),
             { id: "m-2", source: "memory" as const, text: "想玩游戏，好久没联机了", at: now - 3600_000, weight: 0.6 },
         ];
-        const plan = planOutreach({ state, cfg, now, materials, rng: () => 0.5 });
+        const plan = planOutreach({ audience: { isOwner: true, isGroup: false }, state, cfg, now, materials, rng: () => 0.5 });
         const goals = plan.goals;
         expect(goals.length).toBeGreaterThan(1);
         const low = pickGoal(goals, state, now, () => 0);
@@ -426,7 +426,7 @@ describe("提示词与注入块", () => {
     it("需求轮换：连续两次同一需求后，权重被压下去", () => {
         const now = at(14);
         const state = readyState(now);
-        const plan = planOutreach({ state, cfg, now, materials: [chatMaterial(now, "我今天好累")], rng: () => 0.5 });
+        const plan = planOutreach({ audience: { isOwner: true, isGroup: false }, state, cfg, now, materials: [chatMaterial(now, "我今天好累")], rng: () => 0.5 });
         const goal = plan.goal!;
         const drives = effectiveDrives(state, now);
         const fresh = goalWeight(goal, state, drives, now);

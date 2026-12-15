@@ -28,6 +28,8 @@ import * as toolRouting from "./toolRouting";
 import { buildCharter } from "../reply/charter";
 import { buildWorkspaceBlock } from "../reply/workspaceBlock";
 import * as memory from "./memory";
+import { importedMemories } from "../../extensions/resourceLibrary";
+import { homePaths } from "../../kirari-home";
 import * as social from "./social";
 import * as selfOps from "./selfOps";
 import * as locationSvc from "./locationService";
@@ -527,10 +529,18 @@ export async function getReply(options: GetReplyOptions): Promise<ReplyResult> {
         // memoryBlock 提到外层：说话欲望的「底子」信号要知道这一轮有没有记忆命中。
         let memoryBlock = "";
         try {
+            let importedMaterials: ReturnType<typeof importedMemories> = [];
+            try {
+                // 已启用的导入记忆素材（按类别区分隐私；不写入 memories 表）。
+                importedMaterials = importedMemories(homePaths().home);
+            } catch {
+                importedMaterials = [];
+            }
             const mem = await memory.buildMemoryBlock(
                 {
                     sessionId,
                     uid: aiContext.userid,
+                    isOwner: scene?.isOwner === true || isOwnerLocalSession(sessionId),
                     isGroup: String(scene?.chatType || "") === "group",
                     counterpartId: scene?.senderId ? String(scene.senderId) : undefined,
                     // 管理权限角色（owner/admin/user）。只影响"能改什么设置"，
@@ -540,6 +550,7 @@ export async function getReply(options: GetReplyOptions): Promise<ReplyResult> {
                     platform: scene?.platform ? String(scene.platform) : null,
                 },
                 text || "",
+                { materials: importedMaterials },
             );
             memoryBlock = mem.block || "";
             if (memoryBlock) systemPrompt += memoryBlock;

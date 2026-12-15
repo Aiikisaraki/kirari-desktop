@@ -13,7 +13,7 @@ import * as path from "path";
 import { parseManifest, discoverExtensions, ExtensionManifestError } from "./manifest";
 import { ServiceRegistry } from "./services";
 import { buildVoiceOutgoing } from "./voiceOutgoing";
-import { setExtensionHost, getService } from "./host";
+import { ExtensionHost, setExtensionHost, getService } from "./host";
 
 function baseManifest(patch: Record<string, unknown> = {}): Record<string, unknown> {
     return {
@@ -193,4 +193,286 @@ describe("服务转发形态", () => {
         expect(svc.then).toBeUndefined();
         expect(svc.constructor).toBeUndefined();
     });
+});
+
+it("真实子进程按清单注册、调用、卸载工具，拒绝未声明的返回项", async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "kirari-protocol-"));
+    const dir = path.join(rootDir, "demo");
+    const tools = new Map<string, (name: string, args: unknown) => Promise<unknown>>();
+    const host = new ExtensionHost({
+        rootDir, hostVersion: "test",
+        onCapabilities: (_id, cap, invoke) => { tools.set(cap.name, invoke); },
+        onRemoveCapabilities: () => tools.clear(),
+    });
+    try {
+        fs.mkdirSync(dir);
+        const manifest = baseManifest({
+            engine: { runtime: "sidecar", protocol: "jsonrpc-stdio@1", launch: "host-node", command: "index.cjs" },
+            contributions: [{ type: "capability", id: "demo" },
+                { type: "resource", kind: "memory", id: "memo", file: "resources/memo.md" }],
+        });
+        fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify(manifest));
+        fs.writeFileSync(path.join(dir, "index.cjs"), `
+            require("node:readline").createInterface({ input:process.stdin }).on("line", line => {
+                const { id, method, params } = JSON.parse(line);
+                const result = method === "host.hello" ? {ok:true, apiVersion:1, packId:"com.example.demo"} :
+                    method === "capability.list" ? {capabilities:[{name:"demo"}]} :
+                    method === "capability.call" ? params.args.value : null;
+                console.log(JSON.stringify({ jsonrpc:"2.0", id, result }));
+            });
+        `);
+        fs.mkdirSync(path.join(dir, "resources"));
+        const memo = path.join(dir, "resources", "memo.md");
+        fs.writeFileSync(memo, "private-memory");
+        const preview = (await host.inventory()).packs[0].resources;
+        expect(preview[0]).toMatchObject({ key: "com.example.demo/resource/memo", reason: "" });
+        expect(JSON.stringify(preview)).not.toContain("private-memory");
+        expect(host.status()).toEqual([]);
+        await host.startAll();
+        expect(await tools.get("demo")?.("demo", { value: "ok" })).toBe("ok");
+        await host.stopPack("com.example.demo");
+        expect((await host.inventory()).packs[0].resources).toEqual(preview);
+        expect(fs.readFileSync(memo, "utf8")).toBe("private-memory");
+        expect(tools.size).toBe(0);
+        fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify({
+            ...manifest, contributions: [{ type: "capability", id: "other" }],
+        }));
+        await host.startAll();
+        expect(host.status()).toEqual([]);
+        expect(tools.size).toBe(0);
+    } finally {
+        await host.dispose();
+        fs.rmSync(rootDir, { recursive: true, force: true, maxRetries: 3 });
+    }
+});
+
+it("独立导入库保留本地编辑，并保护启用中的依赖", async () => {
+    const { manageResources } = await import("./resourceLibrary");
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "kirari-resources-"));
+    const root = path.join(home, "extensions");
+    const dir = path.join(root, "demo");
+    fs.mkdirSync(path.join(dir, "resources"), { recursive: true });
+    try {
+        fs.writeFileSync(path.join(dir, "resources", "demo.md"), "original");
+        const manifest = parseManifest(baseManifest({ contributions: ["a", "b"].map(id => ({
+            type: "resource", id, kind: "persona", file: "resources/demo.md", requires: id === "b" ? ["a"] : [],
+        })) }));
+        let revision = manageResources(root, [], { action: "list" }).revision;
+        const act = (action: string, id?: string, key?: string, text?: string) => {
+            const result = manageResources(root, [{ manifest, dir }], { action, id, key, text, revision });
+            revision = result.revision;
+            return result;
+        };
+        const a = act("import", undefined, manifest.id + "/resource/a").rows![0].id;
+        const b = act("import", undefined, manifest.id + "/resource/b").rows![1].id;
+        expect(() => act("enable", b)).toThrow();
+        act("enable", a);
+        act("enable", b);
+        expect(() => act("remove", a)).toThrow();
+        act("disable", b);
+        act("edit", a, undefined, "my draft");
+        expect(() => act("update", a)).toThrow();
+        expect(manageResources(root, [], { action: "view", id: a }).text).toBe("my draft");
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+it("MCP 资源导入：格式校验、隐藏密钥、确认后启用并生成运行时配置", async () => {
+    const { manageResources, importedMcpServers } = await import("./resourceLibrary");
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "kirari-mcp-resources-"));
+    const root = path.join(home, "extensions");
+    const dir = path.join(root, "demo");
+    fs.mkdirSync(path.join(dir, "resources"), { recursive: true });
+    try {
+        fs.writeFileSync(path.join(dir, "resources", "local.json"), JSON.stringify({
+            mcpServers: { 本地工具: { command: process.execPath, args: ["server.cjs"], env: { TOKEN: "secret-value" } } },
+        }));
+        fs.writeFileSync(path.join(dir, "resources", "bad.json"), JSON.stringify({
+            mcpServers: { 坏工具: { url: "ftp://example.invalid/mcp" } },
+        }));
+        const manifest = parseManifest(baseManifest({ contributions: [
+            { type: "resource", id: "local", kind: "mcp", title: "演示 MCP", file: "resources/local.json" },
+            { type: "resource", id: "bad", kind: "mcp", title: "坏配置", file: "resources/bad.json" },
+        ] }));
+        const packs = [{ manifest, dir }];
+        let revision = manageResources(root, packs, { action: "list" }).revision;
+        const act = (action: string, extra: Record<string, unknown> = {}) => {
+            const result = manageResources(root, packs, { action, revision, ...extra });
+            revision = result.revision;
+            return result;
+        };
+        const key = manifest.id + "/resource/";
+        expect(() => act("import", { key: key + "bad" })).toThrow(/MCP/);
+        const imported = act("import", { key: key + "local" });
+        const row = imported.rows![0];
+        expect(row.summary).toMatch(/^本地命令 · /);
+        expect(row.enabled).toBe(false);
+        expect(JSON.stringify(imported)).not.toContain("secret-value");
+        const masked = act("view", { id: row.id }).text!;
+        expect(masked).toContain("••••••");
+        expect(masked).not.toContain("secret-value");
+        expect(() => act("enable", { id: row.id })).toThrow(/确认/);
+        expect(importedMcpServers(home)).toEqual([]);
+        act("enable", { id: row.id, allowRun: true });
+        const runtime = importedMcpServers(home, ["演示 MCP"]);
+        expect(runtime).toHaveLength(1);
+        expect(runtime[0]).toMatchObject({
+            id: "import-" + row.id, name: "演示 MCP · 导入", transport: "stdio", enabled: true,
+            env: { TOKEN: "secret-value" },
+        });
+        expect(importedMcpServers(home).map(server => server.name)).toEqual(["演示 MCP"]);
+        const editedText = masked.replace('"TOKEN": "••••••"', '"TOKEN": "••••••", "NEW": "value"');
+        act("edit", { id: row.id, text: editedText });
+        expect(importedMcpServers(home)).toEqual([]);
+        expect(JSON.parse(fs.readFileSync(path.join(home, "imported-resources.json"), "utf8"))[0].text)
+            .toContain("secret-value");
+        expect(JSON.parse(fs.readFileSync(path.join(home, "imported-resources.json"), "utf8"))[0].text)
+            .toContain('"NEW": "value"');
+        act("enable", { id: row.id, allowRun: true });
+        expect(importedMcpServers(home)[0].env).toEqual({ TOKEN: "secret-value", NEW: "value" });
+        act("disable", { id: row.id });
+        expect(importedMcpServers(home)).toEqual([]);
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+it("记忆素材导入：类别校验、来源摘要与启停后的运行时列表", async () => {
+    const { manageResources, importedMemories } = await import("./resourceLibrary");
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "kirari-memory-resources-"));
+    const root = path.join(home, "extensions");
+    const dir = path.join(root, "demo");
+    fs.mkdirSync(path.join(dir, "resources"), { recursive: true });
+    try {
+        fs.writeFileSync(path.join(dir, "resources", "shared.json"), JSON.stringify({
+            category: "shared", content: "一起看过流星雨。",
+        }));
+        fs.writeFileSync(path.join(dir, "resources", "bad.json"), JSON.stringify({
+            category: "secret", content: "不合法类别",
+        }));
+        const manifest = parseManifest(baseManifest({ contributions: [
+            { type: "resource", id: "shared", kind: "memory", title: "共同记忆", file: "resources/shared.json" },
+            { type: "resource", id: "bad", kind: "memory", title: "坏素材", file: "resources/bad.json" },
+        ] }));
+        const packs = [{ manifest, dir }];
+        let revision = manageResources(root, packs, { action: "list" }).revision;
+        const act = (action: string, extra: Record<string, unknown> = {}) => {
+            const result = manageResources(root, packs, { action, revision, ...extra });
+            revision = result.revision;
+            return result;
+        };
+        const key = manifest.id + "/resource/";
+        expect(() => act("import", { key: key + "bad" })).toThrow(/类别|记忆/);
+        const imported = act("import", { key: key + "shared" });
+        const row = imported.rows![0];
+        expect(row).toMatchObject({ enabled: false, summary: "真实共同记忆（仅主人私聊）" });
+        expect(JSON.stringify(imported)).not.toContain("流星雨");
+        expect(importedMemories(home)).toEqual([]);
+        act("enable", { id: row.id });
+        expect(importedMemories(home)).toEqual([{
+            id: row.id, key: key + "shared", title: "共同记忆", version: "1.0.0",
+            category: "shared", content: "一起看过流星雨。",
+        }]);
+        expect(() => act("edit", { id: row.id, text: JSON.stringify({ category: "other", content: "x" }) })).toThrow();
+        expect(importedMemories(home)).toHaveLength(1);
+        act("edit", { id: row.id, text: JSON.stringify({ category: "background", content: "新的背景" }) });
+        expect(importedMemories(home)).toEqual([]);
+        expect(act("list").rows![0].summary).toBe("插件背景");
+        act("enable", { id: row.id });
+        expect(importedMemories(home)[0]).toMatchObject({ category: "background", content: "新的背景" });
+        act("disable", { id: row.id });
+        expect(importedMemories(home)).toEqual([]);
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+it("插件设置：宿主按声明校验、落盘、握手下发并通知运行中的扩展", async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "kirari-settings-host-"));
+    const dir = path.join(rootDir, "demo");
+    fs.mkdirSync(dir);
+    const host = new ExtensionHost({ rootDir, hostVersion: "test" });
+    const packId = "com.example.settings";
+    const waitFor = async (read: () => string) => {
+        const end = Date.now() + 3000;
+        while (Date.now() < end) {
+            const text = read();
+            if (text) return text;
+            await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        throw new Error("等待扩展记录超时");
+    };
+    try {
+        const schema = {
+            type: "object",
+            properties: {
+                greeting: { type: "string", title: "问候", minLength: 1, maxLength: 20, default: "你好" },
+                volume: { type: "integer", title: "音量", minimum: 0, maximum: 100, default: 50 },
+                enabled: { type: "boolean", title: "启用", default: true },
+                style: { type: "string", title: "风格", enum: ["auto", "calm"], default: "auto" },
+                token: { type: "string", title: "令牌", format: "password" },
+            },
+            required: ["greeting"],
+        };
+        fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify(baseManifest({
+            id: packId,
+            engine: { runtime: "sidecar", protocol: "jsonrpc-stdio@1", launch: "host-node", command: "index.cjs" },
+            contributions: [{ type: "settings", id: "voice", title: "语音设置", description: "测试说明", schema }],
+        })));
+        fs.writeFileSync(path.join(dir, "index.cjs"), `
+            const fs = require("node:fs");
+            require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+                const msg = JSON.parse(line);
+                if (msg.method === "host.hello" && typeof msg.id === "number") {
+                    fs.writeFileSync("seen-hello.json", JSON.stringify(msg.params));
+                    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true, apiVersion: 1, packId: ${JSON.stringify(packId)} } }));
+                } else if (msg.method === "settings.changed") {
+                    fs.appendFileSync("seen-changes.jsonl", JSON.stringify(msg.params) + "\\n");
+                }
+            });
+        `);
+        const listed = await host.settingsChoices();
+        expect(listed.issues).toEqual([]);
+        expect(listed.rows).toHaveLength(1);
+        expect(listed.rows[0]).toMatchObject({
+            packId, id: "voice", title: "语音设置", description: "测试说明",
+            values: { greeting: "你好", volume: 50, enabled: true, style: "auto" },
+        });
+        expect(listed.rows[0].fields).toHaveLength(5);
+        await expect(host.setSettings(packId, "voice", { greeting: "" })).rejects.toThrow(/长度/);
+        await expect(host.setSettings(packId, "voice", { greeting: "嗨", extra: 1 })).rejects.toThrow(/未声明/);
+        expect(await host.setSettings(packId, "voice", {})).toEqual({
+            greeting: "你好", volume: 50, enabled: true, style: "auto",
+        });
+
+        await host.startAll();
+        const hello = await waitFor(() => {
+            const file = path.join(dir, "seen-hello.json");
+            return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+        });
+        expect(JSON.parse(hello).settings.voice).toEqual({ greeting: "你好", volume: 50, enabled: true, style: "auto" });
+
+        const saved = await host.setSettings(packId, "voice", {
+            greeting: "嗨", volume: 80, enabled: false, style: "calm", token: "secret-value",
+        });
+        expect(saved).toEqual({ greeting: "嗨", volume: 80, enabled: false, style: "calm", token: "secret-value" });
+        const changed = await waitFor(() => {
+            const file = path.join(dir, "seen-changes.jsonl");
+            return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+        });
+        expect(changed).toContain('"settingsId":"voice"');
+        expect(changed).toContain('"greeting":"嗨"');
+        expect(changed).toContain('"token":"secret-value"');
+        expect(JSON.stringify(await host.inventory())).not.toContain("secret-value");
+        const stored = JSON.parse(fs.readFileSync(path.join(rootDir, "settings.json"), "utf8"));
+        expect(stored[packId].voice.token).toBe("secret-value");
+        expect((await host.settingsChoices()).rows[0].values).toMatchObject({ greeting: "嗨", volume: 80, enabled: false, style: "calm" });
+
+        await host.stopPack(packId);
+        fs.rmSync(path.join(dir, "seen-hello.json"), { force: true });
+        await host.startAll();
+        const again = await waitFor(() => {
+            const file = path.join(dir, "seen-hello.json");
+            return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+        });
+        expect(JSON.parse(again).settings.voice.token).toBe("secret-value");
+    } finally {
+        await host.dispose();
+        fs.rmSync(rootDir, { recursive: true, force: true, maxRetries: 3 });
+    }
 });

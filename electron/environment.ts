@@ -1,4 +1,17 @@
 // Only host-owned labels enter prompts. No device IDs, raw errors or chat text are retained.
+import { decideOutreach, type Audience } from "./ai/presence/presencePolicy";
+
+/** 环境事件注入前的身份与勿扰输入（与主动联系共用同一套策略）。 */
+export type EnvironmentHintContext = {
+    audience: Audience;
+    enabled?: boolean;
+    focus?: boolean;
+    inQuietHours?: boolean;
+    ownerQuiet?: boolean;
+    moodQuiet?: boolean;
+    careBlocked?: boolean | string;
+};
+
 const network = /组网|节点|同步|掉线|重连|主机|设备/;
 const topics = new Map([
     ["speech.tts", { match: /语音|朗读|音色|合成声音|tts/i, down: "语音合成进程异常", up: "语音合成进程已就绪，实际功能尚未验证" }],
@@ -8,7 +21,11 @@ const topics = new Map([
 ]);
 
 export class EnvironmentEvents {
-    private pending = new Map<string, { at: number; failed: boolean }>();
+    private pending = new Map<string, {
+        at: number;
+        failed: boolean;
+        event: { source: "environment"; kind: string; privacy: "owner-private" };
+    }>();
     private link = "";
     private offline?: boolean;
     private device = new Map<string, boolean>();
@@ -64,7 +81,10 @@ export class EnvironmentEvents {
             this.pending.delete(service);
             return;
         }
-        this.pending.set(service, { at: now, failed });
+        this.pending.set(service, {
+            at: now, failed,
+            event: { source: "environment", kind: service + (failed ? ":down" : ":up"), privacy: "owner-private" },
+        });
     }
 
     clear(service: string) {
@@ -88,8 +108,20 @@ export class EnvironmentEvents {
         return gentle ? "gentle" : "";
     }
 
-    hint(turns: readonly { role: string; content: unknown }[], now = Date.now()) {
-        if (this.quiet) return;
+    hint(turns: readonly { role: string; content: unknown }[], now = Date.now(), context?: EnvironmentHintContext) {
+        // 统一隐私/勿扰闸门：缺身份、群聊、联系人、设备静默、专注或安静时段一律不提示。
+        const verdict = decideOutreach({
+            event: { source: "environment", kind: "environment", privacy: "owner-private" },
+            audience: context?.audience,
+            enabled: context?.enabled !== false,
+            focus: context?.focus === true,
+            inQuietHours: context?.inQuietHours === true,
+            deviceQuiet: this.quiet,
+            ownerQuiet: context?.ownerQuiet === true,
+            moodQuiet: context?.moodQuiet === true,
+            careBlocked: context?.careBlocked,
+        });
+        if (!verdict.allowed) return;
         const user = turns.filter(t => t.role === "user" && typeof t.content === "string")
             .slice(-3).map(t => t.content).join(" ");
         for (const [service, event] of this.pending) {

@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { discoveryHealth, setMcpServers, collectToolCapabilities } from "./frontend-tools";
+import { setSkills, executeTool, discoveryHealth, setMcpServers, collectToolCapabilities } from "./frontend-tools";
 
 vi.mock("./http", () => ({
   fetchWithTimeout: vi.fn(async (url: string, options: RequestInit) => {
@@ -43,4 +43,20 @@ it("MCP 复检仅允许主人私聊，重新发现单个服务并保留其他服
   expect(request.mock.calls.map(([url]) => url)).toEqual(Array(3).fill("https://example.invalid/one"));
   expect(collectToolCapabilities()).toHaveLength(2);
   setMcpServers([]);
+});
+
+it("技能只注册有效工具，HTTP 失败不回显响应正文", async () => {
+  const tool = { description: "", parameters: {} };
+  setSkills([{ id: "demo", name: "demo", description: "", enabled: true, tools: [
+    { ...tool, name: "echo", exec: { kind: "echo" } },
+    { ...tool, name: "bad", exec: { kind: "http", url: "https://" } },
+    { ...tool, name: "local", exec: { kind: "http", url: "file:///private" } },
+    { ...tool, name: "auth", exec: { kind: "http", url: "https://example.invalid/auth" } },
+  ] }]);
+  try {
+    expect(collectToolCapabilities().map(tool => tool.name)).toEqual(["frontend__skill_demo_echo", "frontend__skill_demo_auth"]);
+    expect(await executeTool("frontend__skill_demo_auth", {})).toBe("HTTP 403");
+  } finally {
+    setSkills([]);
+  }
 });

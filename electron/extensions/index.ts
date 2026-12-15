@@ -47,6 +47,9 @@ export {
     type AudioFormat,
     type TtsRequest,
     type TtsService,
+    type TtsStreamChunk,
+    type TtsStreamRequest,
+    type TtsStreamResult,
     type VoiceAudio,
     type VoiceInfo,
 } from "./contracts/tts";
@@ -58,3 +61,9 @@ export {
     type VoiceOutgoingContext,
     type VoiceOutgoingPolicy,
 } from "./voiceOutgoing";
+
+export {
+    VoiceTextStream,
+    createVoiceStream,
+    type VoiceStreamOptions,
+} from "./voiceStream";

@@ -23,6 +23,7 @@ const connectionExecutors = new Map<string, Map<string, (args: any, ctx?: any) =
 
 type Provider = { source: "mcp" | "skill" | "extension"; providerId: string };
 const providers = new WeakMap<Capability, Provider>();
+const serviceProviders = new WeakMap<Capability, () => string | undefined>();
 const builtinExecutors = new Map<string, BuiltinModule["dispatch"]>();
 type Failure = "timeout" | "denied" | "execution" | "missing_executor" | "connection";
 type Usage = {
@@ -50,7 +51,7 @@ function recordCompletion(cap: Capability, failure?: Failure) {
 function resultFailure(raw: any): Failure | undefined {
     if (typeof raw === "string") {
         if (/^\s*(?:仅限.*主人|（权限不足|现在是在群里，|关于.+这件事我暂时不方便|permission denied|forbidden)/i.test(raw)) return "denied";
-        if (/^\s*(?:error:|前端工具执行错误：|无法执行工具：|前端无此工具：|HTTP [45]\d\d)/i.test(raw)) return "execution";
+        if (/^\s*(?:error:|未配置 (?:Tavily Key|SearXNG 地址)|当前模型服务不支持图像生成|图片生成失败：|搜索失败（HTTP|前端工具执行错误：|无法执行工具：|前端无此工具：|HTTP [45]\d\d)/i.test(raw)) return "execution";
         if (!raw.trimStart().startsWith("{")) return;
         try { raw = JSON.parse(raw); } catch { return; }
     }
@@ -80,12 +81,14 @@ export function inventory(scopeId: string) {
     const describe = (cap: Capability) => {
         if (!isActive(cap)) return null;
         const provider = providers.get(cap);
-        const source = cap.scope === "global" ? provider?.source ?? "unknown" : cap.scope;
+        const binding = serviceProviders.get(cap);
+        const providerId = binding ? binding() : provider?.providerId;
+        const source = binding ? "extension" : cap.scope === "global" ? provider?.source ?? "unknown" : cap.scope;
         const missing = cap.scope === "builtin" && !builtinExecutors.has(cap.id);
         return {
             ...usage.get(cap),
-            source, providerId: provider?.providerId, device: "local",
-            state: missing ? "unavailable" : "registered",
+            source, providerId, device: "local",
+            state: missing || (binding && !providerId) ? "unavailable" : "registered",
             authorization: "unknown",
         } as const;
     };
@@ -104,6 +107,7 @@ function isActive(cap: Capability) {
 }
 
 type BuiltinModule = {
+    serviceProvider?: () => string | undefined;
     capability: Capability;
     dispatch: (args: any, ctx: any) => Promise<any> | any;
 };
@@ -121,6 +125,7 @@ function loadBuiltin(): void {
                 continue;
             }
             registry.register(cap);
+            if (typeof mod.serviceProvider === "function") serviceProviders.set(cap, mod.serviceProvider);
             if (typeof mod.dispatch === "function") builtinExecutors.set(cap.id, mod.dispatch);
         } catch (e) {
             console.warn(`[capabilities] 加载 ${file} 失败：${e instanceof Error ? e.message : String(e)}`);

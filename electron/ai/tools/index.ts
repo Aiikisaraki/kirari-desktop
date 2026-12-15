@@ -373,30 +373,41 @@ async function searxngSearch(
 
 /**
  * dispatcher：按 ctx.searchProvider 选择搜索源（设置界面用户可选）。
- * 未设 provider（旧数据兼容）→ 回退原优先级：searchEndpoint > searchKey > uapis
+ * 未知非空 provider → 回退原优先级：searchEndpoint > searchKey > uapis
  */
+function searchSource(ctx: ToolContext) {
+    const provider = (ctx.searchProvider || "").toLowerCase();
+    if (provider === "searxng" || provider === "tavily") return provider;
+    if (!provider || provider === "uapis") return "uapis";
+    return ctx.searchEndpoint ? "searxng" : ctx.searchKey ? "tavily" : "uapis";
+}
+
+export function inspectToolConfig(ctx: ToolContext) {
+    const source = searchSource(ctx);
+    const search = source === "tavily" ? (ctx.searchKey?.trim() ? "Tavily 已配置密钥" : "Tavily 缺少密钥") :
+        source === "searxng" ? (ctx.searchEndpoint?.trim() ? "SearXNG 已配置地址" : "SearXNG 缺少地址") :
+        "UAPI 支持免密钥搜索";
+    const image = typeof ctx.openai?.images?.generate === "function" ? "客户端有生图接口，模型支持情况未验证" :
+        "当前会话缺少生图接口";
+    return "内置工具配置（未联网验证）\nweb_search " + search + "\ngenerate_image " + image;
+}
+
 export async function webSearch(
     args: { query?: string; topic?: string } = {},
     ctx: ToolContext = {},
 ): Promise<string> {
-    const provider = (ctx?.searchProvider || "").toLowerCase();
+    const provider = searchSource(ctx ?? {});
     if (provider === "searxng") {
-        return ctx?.searchEndpoint
+        return ctx?.searchEndpoint?.trim()
             ? await searxngSearch(args, ctx.searchEndpoint)
             : "未配置 SearXNG 地址，无法使用自建搜索。请在设置里填写地址，或把搜索提供商改回「UAPI（默认）」。";
     }
     if (provider === "tavily") {
-        return ctx?.searchKey
+        return ctx?.searchKey?.trim()
             ? await tavilySearch(args, ctx.searchKey)
             : "未配置 Tavily Key，无法使用 Tavily 搜索。请在设置里填写 Key，或把搜索提供商改回「UAPI（默认）」。";
     }
-    if (provider === "uapis" || provider === "") {
-        return await uapiSearch(args, ctx?.searchKey);
-    }
-    // 未知 provider 兜底
-    if (ctx?.searchEndpoint) return await searxngSearch(args, ctx.searchEndpoint);
-    if (ctx?.searchKey) return await tavilySearch(args, ctx.searchKey);
-    return await uapiSearch(args);
+    return await uapiSearch(args, ctx?.searchKey);
 }
 
 /**

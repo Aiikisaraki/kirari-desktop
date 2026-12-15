@@ -1,3 +1,4 @@
+import { inspectResources } from "./protocol";
 import { environment } from "../environment";
 import fs from "node:fs";
 import path from "node:path";
@@ -15,6 +16,45 @@ import { ALLOWED_PERMISSIONS, discoverExtensions, type DiscoveredExtension } fro
 import { ExtensionRuntime, type RemoteCapability } from "./runtime";
 import { ServiceRegistry } from "./services";
 import type { Contribution, ExtensionManifest, HostHello } from "./types";
+import {
+    normalizeSettingsSchema,
+    validateSettingsValues,
+    type SettingsField,
+    type SettingsValues,
+} from "./settingsSchema";
+
+export type SettingsRow = {
+    packId: string;
+    packName: string;
+    packVersion: string;
+    id: string;
+    title: string;
+    description?: string;
+    fields: SettingsField[];
+    values: SettingsValues;
+    error?: string;
+    active: boolean;
+};
+
+type SettingsStore = Record<string, Record<string, Record<string, unknown>>>;
+
+function readSettingsFile(rootDir: string): SettingsStore {
+    const file = path.join(rootDir, "settings.json");
+    try {
+        const raw = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error();
+        for (const [packId, settings] of Object.entries(raw)) {
+            if (!packId || !settings || typeof settings !== "object" || Array.isArray(settings)) throw new Error();
+            for (const [id, values] of Object.entries(settings)) {
+                if (!id || !values || typeof values !== "object" || Array.isArray(values)) throw new Error();
+            }
+        }
+        return raw as SettingsStore;
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+        throw new Error("settings.json 无法读取或格式错误，请先修复设置文件");
+    }
+}
 
 /** 能力回调：把扩展包贡献的工具交给宿主注册（由调用方决定注册到哪）。 */
 export type CapabilityRegistrar = (
@@ -204,6 +244,8 @@ export class ExtensionHost {
     async inventory() {
         const found = await this.scan();
         const live = this.status();
+        let choices: Map<string, string> | undefined;
+        try { choices = this.readPreferences(); } catch { /* 保留运行状态，标记配置不可读 */ }
         const claims = new Map<string, number>();
         for (const item of found) {
             if (item.error || !fs.existsSync(path.join(item.dir, item.manifest.engine.command))) continue;
@@ -215,17 +257,28 @@ export class ExtensionHost {
         }
         const packs = found.map(({ manifest, dir, error }) => {
             const { id, name, version, contributions = [] } = manifest;
+            const duplicate = found.filter(item => !item.error && item.manifest.id === id).length > 1;
+            const resources = error ? [] : inspectResources(manifest, duplicate, file => {
+                try {
+                    let current = dir;
+                    for (const part of file.split("/")) {
+                        current = path.join(current, part);
+                        if (fs.lstatSync(current).isSymbolicLink()) return false;
+                    }
+                    return fs.statSync(current).isFile();
+                } catch { return false; }
+            });
             const keys = contributions.map(c => c.type + "/" + c.id);
             const active = live.find(p => p.packId === id && p.dir === dir);
             const reasons: string[] = [];
             if (error) reasons.push("清单无效");
             else {
                 if (!fs.existsSync(path.join(dir, manifest.engine.command))) reasons.push("缺少入口文件");
-                if (found.filter(item => !item.error && item.manifest.id === id).length > 1) reasons.push("扩展 ID 重复");
+                if (duplicate) reasons.push("扩展 ID 重复");
                 try {
                     const missing = missingPermissions(manifest, this.opts.rootDir);
                     if (missing.length) reasons.push("缺少授权 " + missing.join(", "));
-                    const choices = this.readPreferences();
+                    if (!choices) throw new Error("Invalid preferences");
                     for (const key of keys) {
                         const selected = choices.get(key);
                         if (selected && selected !== id) reasons.push(key + " 已指定 " + selected);
@@ -237,9 +290,31 @@ export class ExtensionHost {
             }
             const state = !active ? "未启动" : active.error ? "异常" : active.idle ? "休眠" :
                 active.running ? "运行中" : "未运行";
-            return { id, name, version: error ? undefined : version, keys, state, reasons, active: !!active };
+            return { id, name, version: error ? undefined : version, keys, resources, state, reasons, active: !!active };
         });
-        return { packs, issues: this.startupIssues };
+        // 以实际服务注册为准，配置变更或磁盘文件移除后旧进程可能仍在运行。
+        const bindings = new Map(this.services.list().map(item => ["service/" + item.id, item.packId] as const));
+        const keys = new Set([...bindings.keys(), ...packs.flatMap(pack => pack.keys), ...(choices?.keys() ?? [])]);
+        const services = [...keys].filter(key => /^service\/[a-z0-9._-]+$/.test(key)).sort().map(key => {
+            const selected = choices?.get(key) ?? null;
+            const provider = bindings.get(key) ?? null;
+            const active = live.find(item => item.packId === provider);
+            const state = !provider ? "unbound" : !active ? "unknown" : active.error ? "error" :
+                active.idle ? "idle" : active.running ? "running" : "stopped";
+            const candidates = packs.filter(pack => pack.keys.includes(key) && (!selected || pack.id === selected));
+            const reasons = new Set<string>();
+            if (!choices) reasons.add("提供者配置不可读");
+            if (selected && !candidates.length) reasons.add("未发现指定提供者的服务声明");
+            if (provider && selected && provider !== selected) reasons.add("当前绑定与指定提供者不一致");
+            if (!provider) {
+                for (const pack of candidates) for (const reason of pack.reasons) reasons.add(reason);
+                if (!reasons.size) reasons.add("尚未绑定，请检查扩展启动状态");
+            } else if (!packs.some(pack => pack.active && pack.id === provider && pack.keys.includes(key))) {
+                reasons.add("当前绑定与磁盘清单不一致");
+            }
+            return { key, selected, provider, state, reasons: [...reasons] };
+        });
+        return { packs, services, issues: this.startupIssues };
     }
 
     private readPreferences() {
@@ -333,10 +408,90 @@ export class ExtensionHost {
         }
     }
 
-    private writeConfig(name: "providers.json" | "grants.json", data: object) {
+    /** 通用插件设置：按清单里的 settings 贡献返回字段定义、当前值与错误。 */
+    async settingsChoices(): Promise<{ rows: SettingsRow[]; issues: string[] }> {
+        const found = await this.scan();
+        const issues: string[] = [];
+        let store: SettingsStore = {};
+        let storeError = "";
+        try {
+            store = readSettingsFile(this.opts.rootDir);
+        } catch (error) {
+            storeError = error instanceof Error ? error.message : "settings.json 无法读取";
+            issues.push(storeError);
+        }
+        const counts = new Map<string, number>();
+        for (const item of found) {
+            if (item.error) continue;
+            counts.set(item.manifest.id, (counts.get(item.manifest.id) || 0) + 1);
+        }
+        const rows: SettingsRow[] = [];
+        for (const item of found) {
+            if (item.error) continue;
+            const { manifest } = item;
+            const duplicate = (counts.get(manifest.id) || 0) > 1;
+            for (const c of manifest.contributions) {
+                if (c.type !== "settings") continue;
+                let fields: SettingsField[] = [];
+                let values: SettingsValues = {};
+                let error = "";
+                if (duplicate) error = "扩展 ID 重复，设置不生效";
+                else if (!c.schema) error = "扩展未声明设置结构";
+                else {
+                    try {
+                        const schema = normalizeSettingsSchema(c.schema);
+                        fields = schema.fields;
+                        if (storeError) error = storeError;
+                        else {
+                            try {
+                                values = validateSettingsValues(schema, store[manifest.id]?.[c.id] ?? {}, { partial: true });
+                            } catch {
+                                error = "已保存的设置与当前声明不符，请重新填写并保存";
+                                values = validateSettingsValues(schema, {}, { partial: true });
+                            }
+                        }
+                    } catch (e) {
+                        error = e instanceof Error ? e.message : "设置声明无效";
+                    }
+                }
+                rows.push({
+                    packId: manifest.id,
+                    packName: manifest.name,
+                    packVersion: manifest.version,
+                    id: c.id,
+                    title: c.title,
+                    description: c.description,
+                    fields,
+                    values,
+                    ...(error ? { error } : {}),
+                    active: this.runtimes.has(manifest.id),
+                });
+            }
+        }
+        return { rows, issues };
+    }
+
+    /** 校验并保存某项插件设置；只在校验通过后落盘并通知运行中的扩展进程。 */
+    async setSettings(packId: string, id: string, values: unknown): Promise<SettingsValues> {
+        const found = (await this.scan()).filter(item => !item.error && item.manifest.id === packId);
+        if (found.length !== 1) throw new Error("扩展不存在或 ID 重复");
+        const contribution = found[0].manifest.contributions.find(c => c.type === "settings" && c.id === id);
+        if (!contribution || contribution.type !== "settings") throw new Error("找不到插件设置声明");
+        if (!contribution.schema) throw new Error("扩展未声明设置结构");
+        const schema = normalizeSettingsSchema(contribution.schema);
+        const clean = validateSettingsValues(schema, values);
+        const store = readSettingsFile(this.opts.rootDir);
+        store[packId] = store[packId] || {};
+        store[packId][id] = clean;
+        this.writeConfig("settings.json", store);
+        this.runtimes.get(packId)?.notifySettingsChanged(id, clean);
+        return clean;
+    }
+
+    private writeConfig(name: "providers.json" | "grants.json" | "settings.json", data: object) {
         const file = path.join(this.opts.rootDir, name);
         const temp = file + "." + process.pid + "." + Date.now();
-        fs.writeFileSync(temp, JSON.stringify(data, null, 2), { flag: "wx" });
+        fs.writeFileSync(temp, JSON.stringify(data, null, 2), { flag: "wx", mode: 0o600 });
         try {
             fs.renameSync(temp, file);
         } finally {
@@ -358,6 +513,19 @@ export class ExtensionHost {
             userDataDir: this.opts.userDataDir,
             locale: this.opts.locale,
         };
+        try {
+            const store = readSettingsFile(this.opts.rootDir);
+            const settings: Record<string, Record<string, unknown>> = {};
+            for (const c of item.manifest.contributions) {
+                if (c.type !== "settings" || !c.schema) continue;
+                try {
+                    settings[c.id] = validateSettingsValues(
+                        normalizeSettingsSchema(c.schema), store[id]?.[c.id] ?? {}, { partial: true },
+                    );
+                } catch { /* 声明或旧值无效时不阻断启动，设置页会提示 */ }
+            }
+            if (Object.keys(settings).length) hello.settings = settings;
+        } catch { /* settings.json 损坏不影响扩展启动 */ }
         const onHealth = (failed: boolean) => {
             if (this.runtimes.get(id) !== runtime) return;
             for (const c of item.manifest.contributions) {

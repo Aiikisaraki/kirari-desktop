@@ -35,11 +35,23 @@ type NetSnapshot = {
         usedBy: string | null;
         revoked: boolean;
     }[];
-    members: { deviceId: string; name: string; online: boolean; since: number; runtime?: { product: "core" | "desktop"; version: string } }[];
+    members: {
+        deviceId: string; name: string; online: boolean; since: number;
+        runtime?: { product: "core" | "desktop"; version: string };
+        lastSeenAt?: number;
+        sync?: NetMemberSync;
+    }[];
     leafStatus?: string;
     pendingBackfill?: number;
+    leafSync?: { pendingBackfill: number; configVersion: number; configAppliedAt: number; configError: string; backfillAckAt: number };
     relay?: { running: number; queued: number; maxConcurrent: number; maxQueue: number } | null;
     syncWhitelist?: string[];
+};
+
+type NetMemberSync = {
+    expectedConfigVersion?: number; ackedConfigVersion?: number;
+    configAppliedAt?: number; configError?: string; inSync?: boolean;
+    backfillReceived?: number; backfillAt?: number;
 };
 
 const netApi = (window as any).netApi;
@@ -310,6 +322,8 @@ type DeviceCaps = {
     mcpServers: string[];
     skills: string[];
     toolNames: { name: string; source: "mcp" | "skill"; owner: string }[];
+    stale?: boolean;
+    capsUpdatedAt?: number | null;
 };
 const deviceCaps = ref<Record<string, DeviceCaps>>({});
 
@@ -334,7 +348,23 @@ function capsSummary(deviceId: string): string {
     if (c.skills?.length) parts.push(`技能 ${c.skills.length} 个`);
     const tools = parts.length ? `可远程调用：${parts.join("、")}` : "";
     const sensing = c.environment?.includes("display-layout") ? "可感知显示器布局" : "";
-    return [tools, sensing].filter(Boolean).join(" · ");
+    return [tools, sensing, c.stale ? "上次已知能力（当前离线）" : ""].filter(Boolean).join(" · ");
+}
+
+function memberSyncText(sync?: NetMemberSync): string {
+    if (!sync) return "";
+    const parts: string[] = [];
+    if (sync.configError) parts.push(`配置同步失败：${sync.configError}`);
+    else if (sync.expectedConfigVersion !== undefined) {
+        parts.push(sync.inSync
+            ? `配置已同步 v${sync.ackedConfigVersion}`
+            : `等待配置确认 v${sync.expectedConfigVersion}${sync.ackedConfigVersion !== undefined ? `（当前 v${sync.ackedConfigVersion}）` : ""}`);
+    }
+    if (sync.backfillReceived) parts.push(`已接收离线补传 ${sync.backfillReceived} 条`);
+    return parts.join(" · ");
+}
+function lastSeenText(time?: number): string {
+    return time ? `最近在线 ${new Date(time).toLocaleString()}` : "";
 }
 
 let offState: ((s: NetSnapshot) => void) | null = null;
@@ -396,7 +426,7 @@ onUnmounted(() => {
 
                 <div class="sk-row"><div class="sk-row__main"><div><h3 class="sk-row__title">已接入的设备</h3><p class="sk-row__desc">移除后那台设备就再也连不上了。</p></div></div></div>
                 <p v-if="!memberRows.length" class="sk-empty">还没有设备接入。</p>
-                <div v-else class="sk-items"><article v-for="m in memberRows" :key="m.deviceId" class="sk-item"><div class="sk-item__main"><div class="sk-item__title">{{ m.name }}<span class="sk-badge" :class="m.online ? 'sk-badge--ok' : 'sk-badge--warn'">{{ m.online ? "在线" : "离线" }}</span></div><p v-if="'runtime' in m && m.runtime" class="sk-item__meta">{{ m.runtime.product === "core" ? "Core" : "桌宠版" }} {{ m.runtime.version }}</p><p v-if="capsSummary(m.deviceId)" class="sk-item__meta">{{ capsSummary(m.deviceId) }}</p></div><div class="sk-item__ops"><button v-if="!m.isSelf" type="button" class="sk-btn sk-btn--ghost sk-btn--sm sk-btn--danger" @click="removeDevice(m.deviceId, m.name)">移除</button></div></article></div>
+                <div v-else class="sk-items"><article v-for="m in memberRows" :key="m.deviceId" class="sk-item"><div class="sk-item__main"><div class="sk-item__title">{{ m.name }}<span class="sk-badge" :class="m.online ? 'sk-badge--ok' : 'sk-badge--warn'">{{ m.online ? "在线" : "离线" }}</span></div><p v-if="'runtime' in m && m.runtime" class="sk-item__meta">{{ m.runtime.product === "core" ? "Core" : "桌宠版" }} {{ m.runtime.version }}</p><p v-if="!m.online && 'lastSeenAt' in m && m.lastSeenAt" class="sk-item__meta">{{ lastSeenText(m.lastSeenAt) }}</p><p v-if="capsSummary(m.deviceId)" class="sk-item__meta">{{ capsSummary(m.deviceId) }}</p><p v-if="'sync' in m && memberSyncText(m.sync)" class="sk-item__meta">{{ memberSyncText(m.sync) }}</p></div><div class="sk-item__ops"><button v-if="!m.isSelf" type="button" class="sk-btn sk-btn--ghost sk-btn--sm sk-btn--danger" @click="removeDevice(m.deviceId, m.name)">移除</button></div></article></div>
 
                 <!-- 出口忙不忙 -->
                 <p v-if="snap?.relay && (snap.relay.running > 0 || snap.relay.queued > 0)" class="sk-hint">
@@ -417,6 +447,8 @@ onUnmounted(() => {
 
                 <div class="sk-row"><div class="sk-row__main"><div><h3 class="sk-row__title">与主机的连接</h3><p class="sk-row__desc"><template v-if="online">已连接到 {{ snap?.hostName }}，聊天会用它的大脑。</template><template v-else>没连上主机，现在用的是这台设备自己的大脑。主机重新打开组网后可以自动接回。</template></p></div></div><div class="sk-row__control"><button v-if="!online" type="button" class="sk-btn sk-btn--primary sk-btn--sm" :disabled="busy" @click="turnOn">重新接入</button><code class="sk-code--inline">{{ snap?.address || "—" }}:{{ snap?.port }}</code></div></div>
                 <div v-if="pendingBackfill > 0" class="sk-row"><div class="sk-row__main"><div><h3 class="sk-row__title">有 {{ pendingBackfill }} 条对话没同步</h3><p class="sk-row__desc">断线期间本机独立聊的记录只会补传给主机留档，不会重新问大脑，也不会重复显示给别人。</p></div></div><div class="sk-row__control"><button type="button" class="sk-btn sk-btn--ghost sk-btn--sm" :disabled="busy" @click="flushNow">立即同步</button></div></div>
+                <div v-if="snap?.leafSync?.configError" class="sk-row"><div class="sk-row__main"><div><h3 class="sk-row__title">最近一次配置下发应用失败</h3><p class="sk-row__desc">{{ snap.leafSync.configError }}。这台设备当前仍使用本机原有配置。</p></div></div></div>
+                <div v-else-if="snap?.leafSync?.configAppliedAt" class="sk-row"><div class="sk-row__main"><div><h3 class="sk-row__title">配置已同步 v{{ snap.leafSync.configVersion }}</h3><p class="sk-row__desc">应用到本机的时间：{{ new Date(snap.leafSync.configAppliedAt).toLocaleString() }}。</p></div></div></div>
                 <div class="sk-row"><div class="sk-row__main"><div><h3 class="sk-row__title">移除自己</h3><p class="sk-row__desc">移除后会清掉本机的连接信息，下次要重新填连接码。</p></div></div><div class="sk-row__control"><button type="button" class="sk-btn sk-btn--ghost sk-btn--sm sk-btn--danger" @click="leaveHost">移除自己</button></div></div>
 
                 <!-- 额度明示（必须） -->

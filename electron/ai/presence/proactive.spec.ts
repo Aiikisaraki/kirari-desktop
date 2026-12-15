@@ -69,36 +69,36 @@ describe("三重闸门：三个时机共用一份账本", () => {
     const cfg = { enabled: true, focus: false, dailyMax: 3 };
 
     it("白天 + 没说过 + 必中 → 可以说", () => {
-        const v = gate({ cfg, ledger: null, today, inQuietHours: false, focus: false, now, chance: 1 });
+        const v = gate({ audience: { isOwner: true, isGroup: false }, cfg, ledger: null, today, inQuietHours: false, focus: false, now, chance: 1 });
         expect(v.fire).toBe(true);
     });
 
     it("安静时段 → 不说", () => {
-        const v = gate({ cfg, ledger: null, today, inQuietHours: true, focus: false, now, chance: 1 });
+        const v = gate({ audience: { isOwner: true, isGroup: false }, cfg, ledger: null, today, inQuietHours: true, focus: false, now, chance: 1 });
         expect(v.fire).toBe(false);
         expect(v.reason).toBe("安静时段");
     });
 
     it("专注模式 → 不打扰", () => {
-        const v = gate({ cfg, ledger: null, today, inQuietHours: false, focus: true, now, chance: 1 });
+        const v = gate({ audience: { isOwner: true, isGroup: false }, cfg, ledger: null, today, inQuietHours: false, focus: true, now, chance: 1 });
         expect(v.fire).toBe(false);
         expect(v.reason).toContain("专注模式");
     });
 
     it("今天已说满 3 次 → 不再说", () => {
-        const v = gate({ cfg, ledger: { date: today, count: 3 }, today, inQuietHours: false, focus: false, now, chance: 1 });
+        const v = gate({ audience: { isOwner: true, isGroup: false }, cfg, ledger: { date: today, count: 3 }, today, inQuietHours: false, focus: false, now, chance: 1 });
         expect(v.fire).toBe(false);
         expect(v.reason).toContain("3 次");
     });
 
     it("概率没掷中 → 不说", () => {
-        const v = gate({ cfg, ledger: null, today, inQuietHours: false, focus: false, now, chance: 0, rng: () => 0.99 });
+        const v = gate({ audience: { isOwner: true, isGroup: false }, cfg, ledger: null, today, inQuietHours: false, focus: false, now, chance: 0, rng: () => 0.99 });
         expect(v.fire).toBe(false);
         expect(v.reason).toContain("没掷中");
     });
 
     it("总开关关着 → 不说", () => {
-        const v = gate({ cfg: { enabled: false }, ledger: null, today, inQuietHours: false, focus: false, now, chance: 1 });
+        const v = gate({ audience: { isOwner: true, isGroup: false }, cfg: { enabled: false }, ledger: null, today, inQuietHours: false, focus: false, now, chance: 1 });
         expect(v.fire).toBe(false);
         expect(v.reason).toContain("关着");
     });

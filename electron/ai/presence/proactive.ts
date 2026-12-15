@@ -26,6 +26,8 @@
 // 两端对齐的机器闸门见 electron/ai/presence/proactive.spec.ts 与核心版
 // scripts/smoke-proactive.js（同一批断言，33 项）。
 
+import { decideOutreach, type Audience } from "./presencePolicy";
+
 // ── 类型（JS 版没有，TS 版补上；逻辑与常量一字不改）──────────────────
 
 /** 两个关系时机：聊完补话 / 久未联系。互斥，同一轮只会命中一个。 */
@@ -80,6 +82,8 @@ export interface GateConfig {
 export interface GateInput {
     /** presence 配置（dailyMax / quietStart / quietEnd / focus） */
     cfg?: GateConfig;
+    /** 目标会话身份：只允许已确认的主人私聊 */
+    audience?: Audience;
     /** 主动账本 */
     ledger?: ProactiveLedger | null;
     /** YYYY-MM-DD */
@@ -88,6 +92,14 @@ export interface GateInput {
     inQuietHours?: boolean;
     /** 是否专注模式（不打扰） */
     focus?: boolean;
+    /** 设备专注/锁屏/休眠 */
+    deviceQuiet?: boolean;
+    /** 主人最近明确说“别打扰” */
+    ownerQuiet?: boolean;
+    /** 语义情绪判定为需要安静 */
+    moodQuiet?: boolean;
+    /** 关心决策已阻断（false/空 = 未阻断；字符串 = 阻断原因） */
+    careBlocked?: boolean | string;
     now?: number;
     rng?: Rng;
     /** 该时机的概率 */
@@ -186,16 +198,23 @@ export function markUsed(ledger: ProactiveLedger | null | undefined, today: stri
 export function gate(input: GateInput): GateVerdict {
     const o = input || ({} as GateInput);
     const cfg = o.cfg || {};
-    if (cfg.enabled === false) return { fire: false, reason: "主动联系关着" };
-    if (o.focus === true || cfg.focus === true) return { fire: false, reason: "专注模式（不主动打扰）" };
-    if (o.inQuietHours === true) return { fire: false, reason: "安静时段" };
     const used = usedToday(o.ledger, o.today);
-    const dailyMax = Number(cfg.dailyMax);
-    if (Number.isFinite(dailyMax) && dailyMax > 0 && used >= dailyMax) {
-        return { fire: false, reason: "今天已经主动说过 " + used + " 次" };
-    }
-    if (!roll(o.chance as number, o.rng)) return { fire: false, reason: "这一轮没掷中" };
-    return { fire: true, reason: "可以说" };
+    const verdict = decideOutreach({
+        event: { source: "presence", kind: "proactive-gate", privacy: "owner-private" },
+        audience: o.audience,
+        enabled: cfg.enabled !== false,
+        focus: o.focus === true || cfg.focus === true,
+        inQuietHours: o.inQuietHours === true,
+        deviceQuiet: o.deviceQuiet === true,
+        ownerQuiet: o.ownerQuiet === true,
+        moodQuiet: o.moodQuiet === true,
+        careBlocked: o.careBlocked,
+        dailyMax: cfg.dailyMax,
+        usedToday: used,
+        chance: o.chance,
+        rng: o.rng,
+    });
+    return { fire: verdict.allowed, reason: verdict.reason };
 }
 
 /**
@@ -234,4 +253,3 @@ export function buildPermissionBlock(opts?: PermissionOpts): string {
     lines.push("· 别说这是「系统让我发的」或「到点了」—— 是你自己想起来他了。");
     return lines.join("\n");
 }
-
