@@ -15,7 +15,7 @@ type State = Settings & { threads: Thread[]; habits: Habit[]; confirmation?: Con
 
 const stages = { started: "开始", progress: "推进中", blocked: "遇到困难", paused: "暂停", done: "完成", dropped: "放弃" };
 type Stage = keyof typeof stages;
-type Thread = { topic: string; stage: Stage; at: number; asked: number; history: { at: number; stage: Stage }[] };
+type Thread = { topic: string; stage: Stage; at: number; asked: number; history: { at: number; stage: Stage; anchorAt?: number }[] };
 const canFollow = (thread: Thread) => ["started", "progress", "blocked"].includes(thread.stage);
 const refusalPattern = /别再?问|不要再?问|不用再?问|别再?提|不要再?提|不想聊|别记|不要记|不用记|忘掉|撤回|说错了|取消跟进/;
 
@@ -42,15 +42,29 @@ function updateThreads(state: State, recent: Row[], texts: string[], updates: un
         }
         for (const change of proposed) {
             if (change?.index !== index || typeof change.topic !== "string" || !/^[\p{L}\p{N}]{2,16}$/u.test(change.topic) ||
-                !text.includes(change.topic) || typeof change.stage !== "string" || !Object.hasOwn(stages, change.stage)) continue;
+                typeof change.stage !== "string" || !Object.hasOwn(stages, change.stage)) continue;
             const topic: string = change.topic;
             const stage: Stage = change.stage;
             const old = state.threads.find(t => t.topic === topic);
             if (old && old.at >= row.timestamp) continue;
+            let anchorAt: number | undefined;
+            if (!text.includes(topic)) {
+                if (stage === "done" || stage === "dropped") continue;
+                const anchor = change.anchor;
+                if (!old || !canFollow(old) || !Number.isInteger(anchor) || anchor < 0 || anchor >= index ||
+                    recent[anchor].role !== "user" || !texts[anchor].includes(topic) ||
+                    !old.history.some(point => point.at === recent[anchor].timestamp && !point.anchorAt) ||
+                    !/这件事|那件事|这个|那个|这项|那项|它|这份|那份/.test(text)) continue;
+                const context = recent.slice(anchor, index + 1).filter(turn => turn.role === "user");
+                if (context.length > 4 || context.some(turn => state.threads.some(other =>
+                    other.topic !== topic && String(turn.content).includes(other.topic)))) continue;
+                if (proposed.some(other => other.topic !== topic)) continue;
+                anchorAt = recent[anchor].timestamp;
+            }
             if (!old && (!/我|最近|正在|这周|打算/.test(text) || ["done", "dropped", "paused"].includes(stage))) continue;
             if (old && !canFollow(old) && !/重新|恢复|继续|重启|又开始/.test(text) && ["started", "progress", "blocked"].includes(stage)) continue;
             if (["done", "dropped"].includes(stage) && /还没|尚未|还未|没完成|没有完成|没做完|没放弃|没有放弃|差点/.test(text)) continue;
-            const history = [...(old?.history ?? []), { at: row.timestamp, stage }].slice(-24);
+            const history = [...(old?.history ?? []), { at: row.timestamp, stage, anchorAt }].slice(-24);
             state.threads = state.threads.filter(t => t.topic !== topic);
             state.threads.push({ topic, stage, history, at: row.timestamp, asked: old?.asked ?? 0 });
             state.threads = state.threads.slice(-24);

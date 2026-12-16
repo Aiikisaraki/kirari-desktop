@@ -263,3 +263,25 @@ it("长期话题跨日形成、更新受阻状态、结束后停止跟进并支�
         rmSync(root, { recursive: true, force: true });
     }
 });
+
+it("指代只更新有主人原话依据的唯一话题", async () => {
+    const root = mkdtempSync(join(tmpdir(), "thread-reference-"));
+    try {
+        const care = new Care(root);
+        care.save({ ...care.read(), relationships: true, afterChat: true });
+        const now = Date.now();
+        const rows = ["我最近在做毕业设计", "那个方案卡住了", "我还在准备期末考试", "它有新进展了"].map(
+            (content, index) => ({ content, timestamp: now - 5000 + index, role: "user" }));
+        await care.review(rows, async () => ({ threads: [
+            { index: 0, topic: "毕业设计", stage: "started" },
+            { index: 1, topic: "毕业设计", stage: "blocked", anchor: 0 },
+            { index: 2, topic: "期末考试", stage: "started" },
+            { index: 3, topic: "毕业设计", stage: "progress", anchor: 0 },
+        ] }), () => false, () => true);
+        const thread = care.read().threads.find(item => item.topic === "毕业设计");
+        expect(thread?.stage).toBe("blocked");
+        expect(thread?.history[1].anchorAt).toBe(rows[0].timestamp);
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});

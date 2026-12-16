@@ -108,7 +108,7 @@ const options = {
     sparse: "低频模式（两次主动联系至少间隔 12 小时）",
 };
 const stageNames: Record<string, string> = { started: "开始", progress: "推进中", blocked: "遇到困难", paused: "暂停", done: "完成", dropped: "放弃" };
-type Thread = { topic: string; at: number; asked: number; history: { stage: string; at: number }[] };
+type Thread = { topic: string; at: number; asked: number; history: { stage: string; at: number; anchorAt?: number }[] };
 type Preferences = Record<keyof typeof options, boolean> & { threads: Thread[]; reactions: number; analysisModel: number; items: { topic: string; at: number; due: number; until: number }[]; response: string; gap: number; reason: string; checked: number };
 const form = ref<Preferences>();
 async function forgetThread(entry: Thread) {
@@ -224,7 +224,9 @@ onMounted(async () => {
                 <p>开启对话后分析后记录话题和进展，最多保留 60 天。开启隐含事项跟进后，可在跨日提及后主动关心。</p>
                 <article v-for="entry in form.threads" :key="entry.topic">
                     <strong>{{ entry.topic }}</strong>
-                    <p v-for="event in entry.history" :key="event.at">{{ new Date(event.at).toLocaleString() }} · {{ stageNames[event.stage] }}</p>
+                    <p v-for="event in entry.history" :key="event.at">{{ new Date(event.at).toLocaleString() }} · {{ stageNames[event.stage] }}
+                        <span v-if="event.anchorAt">（根据 {{ new Date(event.anchorAt).toLocaleString() }} 的话题推测）</span>
+                    </p>
                     <p v-if="entry.asked">最近关心于 {{ new Date(entry.asked).toLocaleString() }}</p>
                     <button type="button" :disabled="busy" @click="forgetThread(entry)">忘记此话题</button>
                 </article>
