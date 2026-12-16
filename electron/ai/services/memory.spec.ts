@@ -262,6 +262,16 @@ it("导入记忆素材按类别注入：背景与虚构经历公开，真实共�
         { id: "3", key: "pack/resource/c", title: "共同记忆", version: "1.0.0", category: "shared" as const, content: "真实共同记忆：一起看过流星雨" },
     ];
     const owner = { sessionId: "local-owner", role: "owner", isOwner: true, counterpartId: "owner-1", isGroup: false };
+    for (const conflict of [
+        { sessionId: "bot-group:123", isGroup: false },
+        { sessionId: "bot-channel:123", isGroup: false },
+        { chatType: "channel" }, { role: "user", isOwner: true },
+        { role: "owner", isOwner: false },
+    ]) {
+        const ctx = { ...owner, ...conflict };
+        const block = (await memory.buildMemoryBlock(ctx, "海边", { materials })).block;
+        expect(block).not.toContain("一起看过流星雨");
+    }
     const ownerBlock = (await memory.buildMemoryBlock(owner, "海边", { materials })).block;
     expect(ownerBlock).toContain("插件背景");
     expect(ownerBlock).toContain("虚构人格经历");

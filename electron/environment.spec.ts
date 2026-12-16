@@ -57,3 +57,44 @@ it("环境提示统一走隐私与勿扰闸门", () => {
     events.setDevice("focus", false);
     assert.ok(events.hint(turns, now, owner)?.prompt.includes("离线"));
 });
+
+it("语气不触发主动消息，明确恢复、换绑、超时后清除", () => {
+    const voice = new EnvironmentEvents();
+    const nowVoice = 5000000;
+    let bound = true;
+    const valid = () => bound;
+    voice.observeVoice("sad", "天气不错", valid, nowVoice);
+    assert.equal(voice.voiceTone(nowVoice), "");
+    voice.observeVoice("neutral", "我很难过", valid, nowVoice);
+    assert.equal(voice.voiceTone(nowVoice), "");
+    voice.observeVoice("sad", "我很难过。", valid, nowVoice);
+    assert.match(voice.voiceTone(nowVoice), /温和/);
+    assert.equal(voice.ownerSignal([], nowVoice), "");
+    voice.ownerSignal([{ role: "user", content: "我好多了", at: nowVoice + 1 }], nowVoice + 2);
+    assert.equal(voice.voiceTone(nowVoice + 2), "");
+    voice.observeVoice("angry", "我好生气", valid, nowVoice);
+    assert.equal(voice.voiceTone(nowVoice + 900000), "");
+    voice.observeVoice("sad", "我难过", valid, nowVoice);
+    bound = false;
+    assert.equal(voice.voiceTone(nowVoice), "");
+});
+
+it("场景随来源过期、断线及主人纠正回退", () => {
+    const events = new EnvironmentEvents();
+    const now = Date.now();
+    events.observeActivity("fullscreen", now);
+    assert.deepEqual(events.conditions("", now), ["busy"]);
+    assert.equal(events.scene(now + 30000), undefined);
+    events.observeActivity("", now);
+    events.observeNetwork({ role: "host", members: [{ deviceId: "leaf", online: true }] });
+    events.observeRemote("leaf", "meeting", now);
+    assert.deepEqual(events.conditions("", now), ["busy", "meeting"]);
+    assert.equal(events.ownerState([], {}, now).allowImplicit, false);
+    assert.deepEqual(events.conditions("", now + 8000), []);
+    events.observeNetwork({ role: "host", members: [{ deviceId: "leaf", online: false }] });
+    assert.deepEqual(events.conditions("", now), []);
+    events.observeActivity("meeting", now);
+    assert.deepEqual(events.conditions("我没在开会", now), []);
+    events.setDevice("locked", true);
+    assert.deepEqual(events.conditions("", now), ["quiet"]);
+});

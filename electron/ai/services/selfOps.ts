@@ -1,3 +1,5 @@
+import { describeProtocols } from "../../adapter/delivery";
+import { nonPrivateScene } from "../presence/presencePolicy";
 import { environment as localEnvironment } from "../../environment";
 import { inspectSkills } from "../skills/skillMd";
 import { getExtensionHost } from "../../extensions/host";
@@ -16,16 +18,16 @@ import * as modelConfig from "../../model-config";
 import { taskStore } from "../events/taskStore";
 import { jobStore } from "../events/jobStore";
 import * as policy from "./selfOpsPolicy";
-import * as memory from "./memory";
 import { homePath } from "../../kirari-home";
 
-export const TOPICS = ["environment", "extensions", "readme", "nodes", "capabilities", "settings", "models", "tasks", "reminders", "thinking", "diagnose", "logs", "audit"] as const;
+export const TOPICS = ["protocols", "environment", "extensions", "readme", "nodes", "capabilities", "settings", "models", "tasks", "reminders", "thinking", "diagnose", "logs", "audit"] as const;
 
 export interface SelfCtx {
     toolConfig?: string;
     node?: unknown;
     page?: unknown;
     isGroup?: boolean;
+    chatType?: string;
     sessionId?: string;
     uid?: number;
     capScope?: string;
@@ -249,6 +251,7 @@ function readTier(role: string): string[] | null {
  * 本文件与 kirari-core 的 src/services/selfOps.js 必须保持一致。
  */
 export function roleOf(ctx: SelfCtx): string {
+    if (ctx.origin === "net-remote" || (ctx.role === "owner" && ctx.isOwner === false)) return "user";
     if (ctx.role) return String(ctx.role);
     if (ctx.isOwner === true) return "owner";
     if (ctx.isOwner === false) return "user";
@@ -269,7 +272,7 @@ export function trustedLocalCtx(ctx: SelfCtx = {} as SelfCtx): SelfCtx {
  * 所以群聊里一律只保留公开面，让他私聊来问。
  */
 function groupGate(topic: string, ctx: SelfCtx): string | null {
-    if (!memory.isGroupSession(ctx.sessionId)) return null;
+    if (!nonPrivateScene(ctx)) return null;
     const safePublic = ["readme", "capabilities", "thinking"];
     if (safePublic.includes(topic)) return null;
     return `现在是在群里，${topic} 这类私下的东西不方便当众说。要聊这个我们私聊。`;
@@ -363,6 +366,7 @@ function discoveryReport(tools: ReturnType<typeof capabilities.inventory>, detai
 async function capabilityOverview(ctx: SelfCtx) {
     const lines = ["本机能力概览（桌宠版）。注册不代表已授权或调用成功。"];
     if (ctx.toolConfig) lines.push(ctx.toolConfig);
+    lines.push("本机 OneBot 和 QQ 官方 Bot 的连接、回复与主动发送能力查 protocols。");
     lines.push("语音合成和 B 站探索由插件提供，分别查 extensions 中的 speech.tts 和 bili.explore。");
     try {
         const tools = capabilities.inventory(ctx.capScope || "local::anon");
@@ -397,9 +401,14 @@ async function capabilityOverview(ctx: SelfCtx) {
 
 export async function readForTool(topic: unknown, ctx: SelfCtx = {}) {
     const key = String(topic).toLowerCase();
-    if (!["extensions", "environment", "capabilities"].includes(key)) return read(topic, ctx);
+    if (!["protocols", "extensions", "environment", "capabilities"].includes(key)) return read(topic, ctx);
     const privateOwner = roleOf(ctx) === "owner" && !ctx.isGroup && ctx.isOwner !== false &&
         (ctx.isOwner === true || ctx.trustedLocal === true) && !groupGate("extensions", ctx);
+    if (key === "protocols") {
+        if (!privateOwner) return "协议详情仅限主人私聊查看。";
+        const { protocolStatus } = await import("../../adapter/adapter-manager");
+        return describeProtocols(protocolStatus());
+    }
     if (key === "capabilities") {
         const descriptions = read(topic, ctx);
         return privateOwner ? (await capabilityOverview(ctx)) + "\n" + descriptions : descriptions;
@@ -603,7 +612,7 @@ function applyField(key: string, value: unknown): void {
 export function update(fields: unknown, ctx: SelfCtx = {}): string {
     // 改设置属于私下行为。群里不落笔改、也不回显改了什么（回显就是泄露），
     // 拥有者自己在群里提也一样——让他私聊说一句，一句话就好。
-    if (memory.isGroupSession(ctx.sessionId)) {
+    if (nonPrivateScene(ctx)) {
         return "group: 现在在群里，改自己设置的事我们私聊说。你私下跟我说一句，我立刻改。";
     }
     // 管理权是分级的：只有 owner 能改她的设定。admin 可以看、可以问，
@@ -675,7 +684,7 @@ export function manage(action: unknown, args: any = {}, ctx: SelfCtx = {}): stri
         return `error: 未知 action「${a}」。可用：${MANAGE_ACTIONS.join(" / ")}`;
     }
     // 群里不操作提醒/任务：建了、改了、取消了都会在群里回显，等于把私下的安排公开。
-    if (memory.isGroupSession(ctx.sessionId)) {
+    if (nonPrivateScene(ctx)) {
         return "group: 提醒和任务的事我们私聊弄，群里说一声就行，具体我来记。";
     }
     // 任务/提醒是拥有者的私人安排，只有他能改。别人可以让我记新的事，

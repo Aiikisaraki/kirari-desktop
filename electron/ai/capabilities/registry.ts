@@ -1,3 +1,4 @@
+import { consumeReplyMedia, type ReplyPlan } from "../../adapter/replyPlan";
 // electron/ai/capabilities/registry.ts
 // 阶段 D：统一能力注册表（桌宠端侧）。与 kirari-core/src/capabilities/registry.js 对称。
 //
@@ -286,8 +287,15 @@ export async function dispatch(
     name: string,
     args: any,
     ctx: any = {},
+    replyPlan?: ReplyPlan,
 ): Promise<DispatchResult> {
     loadBuiltin();
+    // 远端帧没有经本机确认的主人身份，不能借会话 ID 写入本机数据或再转发。
+    const remoteFrame = ctx.origin === "net-remote" || scopeId === "net:remote";
+    if (remoteFrame && ["memory", "plan", "schedule_task", "schedule_reminder", "subagent",
+        "self_manage", "self_update", "mcp_recheck", "bili_explore", "social"].includes(name)) {
+        return { content: "仅限本机已验证会话调用此工具", isError: true, capability: null };
+    }
 
     // 阶段 5：先决定这次调用在哪台设备上执行。
     // 叶子请求 → 叶子自己；主机/QQ/网页端 → 主机自己；模型点名 → 那台设备。
@@ -297,7 +305,7 @@ export async function dispatch(
         // 把 args 也传进去：模型常常不用 @device: 前缀，而是把设备塞在参数里
         // （{"device": "书房"}）或直接挂在工具名前面（「书房 read_file」）。
         // 节点查询由持有全网快照的中心处理，包括来自叶子的对话。
-        if (name !== "mcp_recheck" && !(name === "self_read" && ["nodes", "diagnose"].includes(String(args?.topic).toLowerCase()))) {
+        if (!remoteFrame && name !== "mcp_recheck" && !(name === "self_read" && ["nodes", "diagnose"].includes(String(args?.topic).toLowerCase()))) {
             route = toolRouting.decide(ctx, name, args);
         }
     } catch (e) {
@@ -352,7 +360,10 @@ export async function dispatch(
 
     const timeoutMs = cap.timeoutMs || DEFAULT_CAPABILITY_TIMEOUT_MS;
     try {
-        const raw = await withTimeout(Promise.resolve(executor(routeArgs, ctx)), timeoutMs, realName);
+        const result = await withTimeout(Promise.resolve(executor(routeArgs, ctx)), timeoutMs, realName);
+        const raw = providers.get(cap)?.source === "extension"
+            ? consumeReplyMedia(result, !remoteFrame && ctx.isOwner === true && !ctx.isGroup && !resultFailure(result) ? replyPlan : undefined)
+            : result;
         const content = routeNote + truncateResult(serializeCapabilityResult(raw), cap.truncateChars);
         const failure = resultFailure(raw);
         recordCompletion(cap, failure);

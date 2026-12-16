@@ -221,7 +221,7 @@ export type ResultPusher = (input: {
  * owner：这条任务归谁。sessionId 是本机 UUID（网页/桌宠建的任务）时，
  * 调用方可用它按主人身份键把结果回发到主人 QQ 私聊（用户 2026-11-20 拍板）。
  */
-export type PlatformSender = (input: { sessionId: string; text: string; owner: string }) => boolean | void;
+export type PlatformSender = (input: { sessionId: string; text: string; owner: string }) => boolean | void | Promise<boolean>;
 
 let taskRunner: TaskRunner | null = null;
 let resultPusher: ResultPusher | null = null;
@@ -362,12 +362,12 @@ export function setRoleProbe(probe: RoleProbe | null): void {
  * 所以两条腿都走：能发 QQ 就发 QQ（用户在哪建的就在哪收到），
  * 再推一次桌面（顺便让桌宠说出来）。两边都没有才算真没送达。
  */
-export function deliverResult(
+export async function deliverResult(
     job: { uid: number; sessionId?: string },
     owner: string,
     taskId: string,
     speech: string,
-): { sentDesktop: number; sentPlatform: number } {
+): Promise<{ sentDesktop: number; sentPlatform: number }> {
     let sentDesktop = 0;
     let sentPlatform = 0;
     const sessionId = job.sessionId || sessionIdFor(owner, taskId);
@@ -394,7 +394,7 @@ export function deliverResult(
     //    桌面本地会话（纯 uuid）没有平台通道，只能靠 ①。
     if (platformSender) {
         try {
-            if (platformSender({ sessionId, text: speech, owner })) sentPlatform = 1;
+            if (await platformSender({ sessionId, text: speech, owner })) sentPlatform = 1;
         } catch (e) {
             console.warn("[wsTask] 回发平台消息失败（已忽略）:", (e as Error)?.message || e);
         }
@@ -480,14 +480,14 @@ export async function fire(
                 `[wsTask] 叶子任务 ${owner}/${taskId} 已由主机执行完成（${Date.now() - startedAt}ms，产出写在主机）`,
             );
             const speech = String(res.speech || "").trim();
-            if (deliver && speech) deliverResult(job, owner, taskId, speech);
+            if (deliver && speech) await deliverResult(job, owner, taskId, speech);
             return true;
         }
 
         // ── 主机 / 单机：本地执行 ──
         const result = await runLocally({ owner, taskId, title, instruction, uid, sessionId: job.sessionId });
         if (deliver && result.ok) {
-            deliverResult(job, owner, taskId, result.speech || `「${title}」跑完了。`);
+            await deliverResult(job, owner, taskId, result.speech || `「${title}」跑完了。`);
         }
         return true;
     } catch (e) {

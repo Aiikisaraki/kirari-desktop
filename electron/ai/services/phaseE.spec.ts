@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
-const tmpDir = vi.hoisted(() => `${process.cwd()}/.tmp-test/phase-e-${process.pid}`);
+const tmpDir = vi.hoisted(() => `${process.cwd()}/.tmp-test/phase-e-${process.pid}-${Date.now()}`);
 
 vi.mock("electron", () => ({ app: { getPath: () => tmpDir } }));
 

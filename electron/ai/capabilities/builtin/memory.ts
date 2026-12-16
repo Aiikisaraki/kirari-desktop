@@ -66,9 +66,12 @@ const capability: Capability = defineCapability({
 function ctxOf(ctx: any = {}): memory.MemoryCtx {
     return {
         sessionId: ctx.sessionId,
+        turnId: ctx.turnId,
         uid: ctx.uid,
         // 管理权限角色（owner/admin/user）。只影响"能改什么设置"，不影响她记得谁。
         role: ctx.role || null,
+        isOwner: ctx.isOwner,
+        chatType: ctx.chatType,
         counterpartId: ctx.counterpartId || null,
         isGroup: typeof ctx.isGroup === "boolean" ? ctx.isGroup : memory.isGroupSession(ctx.sessionId),
         // 大模型复核用：把本轮已配好的模型上下文透传给 remember()。

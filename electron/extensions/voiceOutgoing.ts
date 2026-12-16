@@ -46,6 +46,7 @@ export interface VoiceOutgoingContext {
     text: string;
     isGroup: boolean;
     isOwner: boolean;
+    speed?: number;
 }
 
 /**
@@ -72,6 +73,7 @@ export async function buildVoiceOutgoing(
             tts.synthesize({
                 text: ctx.text,
                 voiceId: policy.voiceId,
+                ...(ctx.speed && ctx.speed !== 1 ? { speed: ctx.speed } : {}),
                 format: policy.format ?? "mp3",
             }),
             timeout,

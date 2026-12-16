@@ -30,7 +30,7 @@ type DesktopDeliver = (job: ScheduledJob) => boolean | void;
  * 平台回发回调（由主进程注入）：把一句话发回原来的 QQ 会话。
  * 只对 `bot-<adapterId>-<conversationKey>` 形式的 sessionId 有效，其余返回 false。
  */
-type PlatformDeliver = (input: { text: string; sessionId: string }) => boolean | void;
+type PlatformDeliver = (input: { text: string; sessionId: string }) => boolean | void | Promise<boolean>;
 
 let timer: ReturnType<typeof setInterval> | null = null;
 let scanning = false;
@@ -69,7 +69,7 @@ export function setPlatformDeliverer(handler: PlatformDeliver | null): void {
  *
  * 取值语义：
  *   · `_local`       本机桌面自己建的提醒 → 就是给这台桌面的，收
- *   · 空            老任务没有归属字段 → 照常收（不因噎废食）
+ *   · 空            仅兼容本地旧提醒
  *   · 等于本机主人   → 收
  *   · 其他任何人     → 不收，走平台那条腿回给他
  *   · 查不到主人是谁（全新装机）且这条有归属 → fail-closed，不收
@@ -82,7 +82,9 @@ export function shouldSpeakOnDesktop(
     ownerOfSystem?: string | null,
 ): boolean {
     const ownerKey = String((job as any).ownerKey || "").trim();
-    // 没有归属信息（老任务）或本机自建 → 不拦。
+    // 平台会话、工作空间与子任务可能属于联系人，旧版 _local 不足以证明主人身份。
+    const sid = String(job.sessionId || "").trim();
+    if (/^(?:bot-|workspace:|sub::)/i.test(sid) && (!ownerKey || ownerKey === "_local")) return false;
     if (!ownerKey) return true;
 
     let desktopOwner = ownerOfSystem;
@@ -139,7 +141,7 @@ export function shouldSpeakOnDesktop(
  *   ② 原会话所在平台（QQ 私聊/群）——用户在哪儿定的，就在哪儿收到
  * 两条都失败时**明确告警**，不再假装成功。
  */
-export function deliverReminder(job: ScheduledJob): number {
+export async function deliverReminder(job: ScheduledJob): Promise<number> {
     const text = String(job.payload || "");
     if (!text) {
         console.warn(`[sched] 提醒 job=${job.jobId} 内容为空，跳过`);
@@ -162,7 +164,7 @@ export function deliverReminder(job: ScheduledJob): number {
     //    桌面本地会话（纯 uuid）没有平台通道，只能靠 ①。
     if (deliverPlatform) {
         try {
-            if (deliverPlatform({ text, sessionId: job.sessionId })) sentPlatform = 1;
+            if (await deliverPlatform({ text, sessionId: job.sessionId })) sentPlatform = 1;
         } catch (e) {
             console.warn(`[sched] 提醒 job=${job.jobId} 发回平台失败:`, e instanceof Error ? e.message : e);
         }
@@ -246,7 +248,7 @@ export async function scanOnce(): Promise<number> {
                     }
                     // 送没送到都算「触发过」：once 任务不能因为「没连上」而永远 pending 反复推。
                     // 但送达数会被 deliverReminder 如实打日志，不再假装成功。
-                    deliverReminder(job);
+                    await deliverReminder(job);
                 } else if (job.kind === "daily_brief") {
                     // 阶段 E：简报任务。生成失败也只 warn（briefSchedule 内部回滚档位锁），
                     // job 照常顺延，避免 15s 热循环；当天缺简报由对话时惰性兜底。

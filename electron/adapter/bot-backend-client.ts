@@ -68,6 +68,8 @@ export class BotBackendClient {
     }
 
     async send(payload: {
+        replyPlan?: import("./replyPlan").ReplyPlan;
+        respond?: ResponseListener;
         content: string;
         images: string[];
         sessionId: string;
@@ -87,11 +89,12 @@ export class BotBackendClient {
                 images: Array.isArray(images) ? images : [],
                 locationScope: locationScope ?? null,
                 scene,
+                replyPlan: payload.replyPlan,
                 persona: collectBasePersona() || null,
                 skillPrompts: collectSkillPrompts(),
             });
-            const cb = this.listeners.get(sessionId);
-            if (cb) {
+            const cb = payload.respond ?? this.listeners.get(sessionId);
+            if (cb && !this.disposed) {
                 cb({
                     speech: result.speech,
                     emotion: result.emotion,

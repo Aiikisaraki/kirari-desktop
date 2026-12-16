@@ -189,6 +189,10 @@ export class ExtensionRuntime {
 
     /** 设置更新：只通知当前已启动的进程；休眠/未启动时下次握手会带上最新值。 */
     notifySettingsChanged(settingsId: string, values: unknown): void {
+        // Idle sidecars restart with the saved hello. Do not restore an old online setting.
+        if (values && typeof values === "object" && !Array.isArray(values)) {
+            this.opts.hello.settings = { ...this.opts.hello.settings, [settingsId]: values as Record<string, unknown> };
+        }
         try {
             this.client?.notify(EXTENSION_METHODS.settingsChanged, { settingsId, values });
         } catch { /* 进程已退出，忽略 */ }

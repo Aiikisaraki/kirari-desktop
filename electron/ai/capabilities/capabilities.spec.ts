@@ -21,6 +21,22 @@ import * as caps from "./registry";
 import * as skillMd from "../skills/skillMd";
 
 describe("阶段 D · builtin 自动加载 + schema", () => {
+    it("公开场合及冲突身份不可读私有数据，远端帧不可写本机任务", async () => {
+        const owner = { role: "owner", isOwner: true, sessionId: "local-test" };
+        for (const conflict of [{ isOwner: false }, { isGroup: true }, { chatType: "channel" }, { sessionId: "bot-group:123" }]) {
+            const ctx = { ...owner, ...conflict };
+            const read = await caps.dispatch("test", "self_read", { topic: "settings" }, ctx);
+            const bili = await caps.dispatch("test", "bili_explore", { action: "settings" }, ctx);
+            const social = await caps.dispatch("test", "social", { action: "friends" }, ctx);
+            expect(read.content).not.toContain("当前模型");
+            expect(bili.content).toContain("FORBIDDEN");
+            expect(social.content).toContain("仅限主人私聊");
+        }
+        for (const name of ["memory", "schedule_reminder", "schedule_task", "self_manage", "self_update", "subagent"]) {
+            const result = await caps.dispatch("net:remote", name, {}, { ...owner, origin: "net-remote" });
+            expect(result.isError).toBe(true);
+        }
+    });
     it("区分插件入口与内置配置，不执行生图或暴露密钥", async () => {
         const plugin = caps.inventory("test").find(tool => tool.name === "bili_explore");
         expect(plugin).toMatchObject({ source: "extension", state: "unavailable" });

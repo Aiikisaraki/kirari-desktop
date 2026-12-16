@@ -153,6 +153,7 @@ export type ChatOptions = {
      * 场合信息（群聊/私聊、群名、发言人）。机器人链路从适配器一路带下来，
      * 用于注入【当前场合】段：决定语气松紧 + 守住群聊隐私边界。
      */
+    replyPlan?: import("../adapter/replyPlan").ReplyPlan;
     scene?: RawScene | null;
     /** 阶段 D：能力作用域（本地 UI / 组网 hostExecutor / 机器人），隔离 frontend 工具与技能执行器 */
     capabilityScope?: string | null;
@@ -258,6 +259,7 @@ export async function chat(options: ChatOptions): Promise<ReplyResult> {
             sessionId,
             locationScope,
             scene,
+            replyPlan: options.replyPlan,
             capabilityScope,
             kbContext: kbNormalized,
             onDelta,

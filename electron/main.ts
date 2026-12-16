@@ -1,3 +1,7 @@
+import { monitorScenes } from "./deviceScenes";
+import { stillAppropriate } from "./ownerState";
+import { ReplyMedia } from "./adapter/media";
+import { QQOfficialAdapter } from "./adapter/qqofficial-adapter";
 import { buildPersonaBlock } from "./ai/reply/persona";
 import { buildCharter } from "./ai/reply/charter";
 import { analysisModel } from "./ai/analysisModel";
@@ -40,7 +44,7 @@ import { registerFrontendTools, initEngine, shutdownEngine, chat as engineChat, 
 import { NetManager, SYNC_FIELDS } from "kirari-net";
 import type { HostExecutor, RelayBackfill } from "kirari-net";
 import { setupNetIpc } from "./net/ipc";
-import { getSessionMessages, saveMessage as saveChatMessage, LOCAL_UID } from "./ai/db/storage";
+import { currentBehavior, getSessionMessages, saveMessage as saveChatMessage, LOCAL_UID } from "./ai/db/storage";
 import { buildProactiveRunnerMessages, createProactiveConversationContext, createSafeConversationContextProvider, runProactiveSingleStep } from "./ai/conversationContext";
 import { isOwnerLocalSession } from "./ai/presence/presenceHooks";
 import { readInteraction, writeInteraction } from "./biliIpc";
@@ -585,35 +589,51 @@ ipcMain.handle("ext:control", async (event, id: string, action: string) => {
   await host.controlPack(id, action);
 });
 
-ipcMain.handle("care:preferences", async (event, content?: string, ignore = false) => {
+ipcMain.handle("care:preferences", async (event, content?: string, ignore = false, semantic?: true | "pending" | { at?: number; key?: string; rule: string; expected: string | null }) => {
   if (event.sender !== settingsWindow?.webContents) throw new Error("仅设置窗口可管理主人偏好");
   const sessionId = chatSessionService?.getSessionId();
   if (!sessionId || !isOwnerLocalSession(sessionId)) throw new Error("请先打开主人本机聊天");
   const memory = await import("./ai/services/memory");
   const rows = await getSessionMessages(sessionId, 60);
-  if (content !== undefined) {
-    if (!ignore) await memory.confirmPreference(content, rows, sessionId);
-    new Care(KIRARI_HOME_PATHS.home).discardCandidate(rows, content);
-    return [];
-  }
   const care = new Care(KIRARI_HOME_PATHS.home);
   const { preferenceLines } = await import("./ai/memoryJudge");
-  const cached = care.pendingPreferences(rows, preferenceLines(rows, memory.isSensitive));
-  if (cached.length) return cached;
+  const { preferenceRequest, ruleKey } = await import("./ownerState");
+  const allowed = preferenceLines(rows, memory.isSensitive);
+  if (semantic === "pending") return care.learned(rows, allowed);
+  if (content !== undefined) {
+      const proposal = semantic && semantic !== true ? semantic : undefined;
+      if (proposal?.at !== undefined && !care.learned(rows, allowed).some(candidate =>
+          candidate.at === proposal.at && candidate.key === proposal.key &&
+          candidate.quote === content && candidate.rule === proposal.rule)) throw new Error("候选已变化");
+      if (!ignore) await memory.confirmPreference(content, rows, sessionId, proposal);
+      if (proposal) {
+          const parsed = preferenceRequest(proposal.rule);
+          if (parsed) care.discardRule(ruleKey(parsed), proposal.at);
+      } else care.discardCandidate(rows, content);
+      return [];
+  }
+  const cached = care.pendingPreferences(rows, allowed);
+  if (!semantic && cached.length) return cached;
   const model = analysisModel(care.read().analysisModel);
-  if (model) return suggestPreferences(model, rows, memory.isSensitive);
+  if (model) return suggestPreferences(model, rows, memory.isSensitive, semantic === true);
   const cfg = readModelConfigFile();
   if (!cfg.key || !cfg.model || !cfg.endpoint) throw new Error("请先配置模型");
   const ctx = ensureContext({
     model: cfg.model, endpoint: cfg.endpoint, key: cfg.key, userid: LOCAL_UID,
     searchProvider: cfg.searchProvider, searchKey: cfg.searchKey, searchEndpoint: cfg.searchEndpoint,
   });
-  return suggestPreferences(ctx, rows, memory.isSensitive);
+  return suggestPreferences(ctx, rows, memory.isSensitive, semantic === true);
 });
 
 ipcMain.handle("care:profile", async (event, change) => {
   if (event.sender !== settingsWindow?.webContents) throw new Error("仅设置窗口可管理主人画像");
-  return (await import("./ai/services/memory")).ownerProfile(change);
+  const profile = await (await import("./ai/services/memory")).ownerProfile(change);
+  if (change && !("relation" in change)) {
+    const { preferenceRequest, ruleKey } = await import("./ownerState");
+    const previous = preferenceRequest(change.original);
+    if (previous) new Care(KIRARI_HOME_PATHS.home).discardRule(ruleKey(previous));
+  }
+  return profile;
 });
 
 ipcMain.handle("care:persona-suggestion", (event, persona: string) => {
@@ -628,9 +648,14 @@ ipcMain.handle("care:persona-suggestion", (event, persona: string) => {
 ipcMain.handle("care:settings", (event, input) => {
   if (event.sender !== settingsWindow?.webContents) throw new Error("仅设置窗口可管理关心偏好");
   const care = new Care(KIRARI_HOME_PATHS.home);
+  if (input?.forgetThread) return care.forgetThread(input.forgetThread, input.at);
+  if (input?.routineSummary) return care.routineSettings(input.reset);
   if (input?.behavior !== undefined) return care.saveBehavior(input.behavior);
   if (input?.dismiss !== undefined) return care.dismiss(input.dismiss);
-  return input === undefined ? care.read() : care.save(input);
+  const settings = input === undefined ? care.read() : care.save(input);
+  environment.shareScene = settings.shareScenes;
+  if (!settings.deviceScenes) environment.observeActivity("");
+  return settings;
 });
 
 ipcMain.handle("ext:resources", async (event, input) => {
@@ -722,7 +747,7 @@ function reRegisterFrontendTools(): void {
 // `private:<userId>` / `group:<groupId>:<userId>` / `channel:...` / `dm:...`。
 //
 // @returns 是否真的发出去了（true 只是「已交给适配器」，异步发送失败由日志体现）
-function pushToPlatformSession(sessionId: string, text: string): boolean {
+function pushToPlatformSession(sessionId: string, text: string): boolean | Promise<boolean> {
   const sid = String(sessionId || "");
   const body = String(text || "").trim();
   if (!sid || !body) return false;
@@ -737,8 +762,7 @@ function pushToPlatformSession(sessionId: string, text: string): boolean {
   let adapterId = "";
   for (const st of adapterManager.list()) {
     if (rest === st.id || rest.startsWith(`${st.id}-`)) {
-      adapterId = st.id;
-      break;
+      if (st.id.length > adapterId.length) adapterId = st.id;
     }
   }
   if (!adapterId) {
@@ -746,7 +770,7 @@ function pushToPlatformSession(sessionId: string, text: string): boolean {
     return false;
   }
   const adapter = getAdapter(adapterId);
-  if (!adapter) return false;
+  if (!adapter || !adapter.delivery.canPush) return false;
 
   const conversationKey = rest.slice(adapterId.length + 1);
   if (!conversationKey) return false;
@@ -754,34 +778,20 @@ function pushToPlatformSession(sessionId: string, text: string): boolean {
   // 还原成 adapter.sendMessage 需要的 target 形状
   const privateM = /^private:(.+)$/.exec(conversationKey);
   const groupM = /^group:([^:]+):(.*)$/.exec(conversationKey);
-  const channelM = /^channel:(.+)$/.exec(conversationKey);
-  const dmM = /^dm:(.+)$/.exec(conversationKey);
-
   let target: BotIncoming | null = null;
   if (groupM) {
     target = { adapterId, isGroup: true, replyGroupId: groupM[1], senderId: groupM[2] || "", conversationKey, text: "", images: [] };
   } else if (privateM) {
     target = { adapterId, isGroup: false, senderId: privateM[1], conversationKey, text: "", images: [] };
-  } else if (channelM) {
-    target = { adapterId, isGroup: true, replyGroupId: channelM[1], senderId: "", conversationKey, text: "", images: [] };
-  } else if (dmM) {
-    target = { adapterId, isGroup: false, senderId: dmM[1], conversationKey, text: "", images: [] };
   }
   if (!target || (!target.senderId && !target.replyGroupId)) return false;
 
-  // sendMessage 是 async，但调用方（调度器）不 await —— 这里自己兜住异常，
-  // 免得变成 unhandled rejection 把进程告警刷屏。
-  // QQ 官方适配器要求「被动消息上下文」（msg_id），主动推送必然失败；
-  // 那种情况只能落日志，让用户知道这条提醒没送到。
-  Promise.resolve()
-    .then(() => adapter!.sendMessage(target!, { text: body, images: [] }))
-    .then(() => {
-      console.log(`[adapter] 已主动回发到 ${conversationKey}`);
-    })
-    .catch((e: any) => {
-      console.warn(`[adapter] 主动回发失败（${conversationKey}）:`, e?.message || e);
+  return adapter.sendMessage(target, { text: body, images: [], proactive: true })
+    .then(() => true)
+    .catch(error => {
+      console.warn("[bot] 平台回发失败", adapterId, error?.message);
+      return false;
     });
-  return true;
 }
 
 /**
@@ -792,23 +802,24 @@ function pushToPlatformSession(sessionId: string, text: string): boolean {
  * 到点必须回到她的 QQ 私聊（用户 2026-11-20 拍板）。按 people.role=owner 的
  * 规范键找配置了这位主人的适配器直发私聊，客人任务绝不走这里。
  */
-function pushToOwnerPrivate(ownerKey: string, text: string): boolean {
+function pushToOwnerPrivate(ownerKey: string, text: string): boolean | Promise<boolean> {
   const key = String(ownerKey || "").trim();
   const body = String(text || "").trim();
   if (!key || !body || !adapterManager) return false;
   for (const st of adapterManager.list()) {
     if (String(st.ownerAccount || "").trim() !== key) continue;
     const adapter = getAdapter(st.id);
-    if (!adapter) continue;
+    if (!adapter || !adapter.delivery.canPush) continue;
     const target: BotIncoming = {
       adapterId: st.id, isGroup: false, senderId: key,
       conversationKey: `private:${key}`, text: "", images: [],
     };
-    Promise.resolve()
-      .then(() => adapter!.sendMessage(target, { text: body, images: [] }))
-      .then(() => console.log(`[adapter] 已把主人任务回发到 ${st.id} 私聊 (${key})`))
-      .catch((e: any) => console.warn(`[adapter] 主人任务回发私聊失败 (${key}):`, e?.message || e));
-    return true;
+    return adapter.sendMessage(target, { text: body, images: [], proactive: true })
+      .then(() => true)
+      .catch(error => {
+        console.warn("[adapter] 主人任务回发失败", st.id, error?.message);
+        return false;
+      });
   }
   return false;
 }
@@ -825,6 +836,7 @@ function initAdapterManager() {
       adapterManager = null;
     }
     adapterManager = new AdapterManager({
+      wakeupRoot: KIRARI_HOME_PATHS.home,
       getDesktopSessionId: () => ensureChatSessionService().getSnapshot().sessionId,
       getAdaptersConfig: () => clientConfig.adapters || [],
       saveAdaptersConfig: (adapters) => {
@@ -2476,6 +2488,12 @@ ipcMain.handle("chat:get-state", () => {
 });
 
 // ---- 机器人适配器管理（OneBot / QQ 官方机器人）----
+ipcMain.handle("adapter:media", (_event, request) => {
+  assertNotLeaf();
+  const cfg = adapterManager?.list().find(item => item.id === request?.adapterId);
+  if (!cfg) throw new Error("适配器不存在");
+  return new ReplyMedia(KIRARI_HOME_PATHS.home, cfg.id).manage(cfg, request);
+});
 ipcMain.handle("adapter:list", () => (adapterManager ? adapterManager.list() : []));
 ipcMain.handle("adapter:add", (_event, cfg) => {
   assertNotLeaf();
@@ -2658,6 +2676,12 @@ ipcMain.handle("presence:set-focus", (_event, on: unknown) => {
 app.whenReady().then(async () => {
   environment.setDevice("focus", !!clientConfig.presenceFocus);
   environment.setDevice("suspended", false);
+  const routineCare = new Care(KIRARI_HOME_PATHS.home);
+  monitorScenes(routineCare);
+  setInterval(() => {
+    try { routineCare.sampleScene(environment.scene()); }
+    catch { console.warn("[care] 场景统计暂不可用"); }
+  }, 300000).unref();
   if (powerMonitor.getSystemIdleState(60) === "locked") environment.setDevice("locked", true);
   powerMonitor.on("lock-screen", () => environment.setDevice("locked", true));
   powerMonitor.on("unlock-screen", () => environment.setDevice("locked", false));
@@ -2816,6 +2840,8 @@ app.whenReady().then(async () => {
     finally { applyingRemote = false; }
   };
   netManager = new NetManager(path.dirname(HOME_PATHS.netState), {
+    sceneProvider: () => environment.shareScene ? environment.localScene() : undefined,
+    onDeviceScene: (id, kind) => environment.observeRemote(id, kind),
     runtime: { product: "desktop", version: app.getVersion() },
     onSnapshot: (snap) => {
       environment.observeNetwork(snap);
@@ -3323,24 +3349,26 @@ app.whenReady().then(async () => {
       const profile = isOwnerLocal
           ? await (await import("./ai/services/memory")).ownerProfile()
           : [];
-      const decision = care.decide(history, Date.now(), profile);
-      const signal = environment.ownerSignal(history.map(row => ({ role: row.role, at: row.timestamp, content: row.content })));
+      const decision = care.decide(history, Date.now(), profile,
+          settings => environment.ownerState(history, { settings, behavior: currentBehavior(), ownerLocal: isOwnerLocal }));
+      const baseline = decision.baseline;
       const careBlocked = decision.blocked ? (decision.state.reason || true) : false;
       const preMoodVerdict = decideOutreach({
         event: { source: "presence", kind: "presence-runner", privacy: "owner-private" },
         audience, ...presenceSchedule.presenceDecisionContext(Date.now()),
         deviceQuiet: environment.quiet,
-        ownerQuiet: signal === "quiet",
+        ownerQuiet: baseline.ownerQuiet,
         careBlocked,
       });
       if (!preMoodVerdict.allowed) return false;
       const analysis = analysisModel(decision.state.analysisModel) || ctx;
       const mood = decision.state.gentle && decision.state.semanticMood
           ? decision.cachedMood || await judgeMood(analysis, history) : "";
+      const state = environment.ownerState(history, { settings: decision.state, mood, behavior: currentBehavior(), ownerLocal: isOwnerLocal });
       const hintContext = {
         audience, ...presenceSchedule.presenceDecisionContext(Date.now()),
         deviceQuiet: environment.quiet,
-        ownerQuiet: signal === "quiet",
+        ownerQuiet: state.ownerQuiet,
         moodQuiet: mood === "quiet",
         careBlocked,
       };
@@ -3348,13 +3376,16 @@ app.whenReady().then(async () => {
         event: { source: "presence", kind: "presence-runner", privacy: "owner-private" },
         ...hintContext,
       });
-      if (!verdict.allowed) return false;
-      const tone = decision.state.gentle && (mood === "gentle" || (mood !== "resolved" && signal === "gentle")) ? "\n主人近期可能有压力。尊重原话，语气轻一些，不追问、不诊断，允许保持安静。" : "";
-      const inferred = tone ? "" : await decision.infer(
+      if (!verdict.allowed || state.blocked) return false;
+      const contactStyle = state.contactStyle + (decision.brief ? "\n主人偏好简短关心，只说一句。" : "");
+      const inferred = !state.allowImplicit ? "" : await decision.infer(
           evidence => judgeFollowUp(analysis, evidence),
           (await import("./ai/services/memory")).isSensitive,
       );
-      const extensionHint = !inferred && decision.state.events && !decision.prompt && !tone && isOwnerLocal
+      const relationOwner = getOwnerKey();
+      const companion = !inferred && !decision.prompt && state.allowImplicit && isOwnerLocal && relationOwner
+          ? (await import("./relationship")).companionTopic((await import("./ai/db/storage")).getDb(), history) : undefined;
+      const extensionHint = !companion && !inferred && state.allowEventHint && !decision.prompt && isOwnerLocal
           ? environment.hint(recentTurns, Date.now(), hintContext) : undefined;
       const parentSessionId = isOwnerLocal ? sessionId : undefined;
       const contextSessionId = parentSessionId || `presence:${LOCAL_UID}`;
@@ -3369,15 +3400,15 @@ app.whenReady().then(async () => {
         { maxRounds: 1, webSearchCap: 0, correctionWebSearchCap: 0, maxTokens: 200, timeoutFloorMs: 1000, timeoutPerRoundMs: 0, timeoutCapMs: 60000 },
         async () => ctx.openai.chat.completions.create({
           model: ctx.model,
-          messages: buildProactiveRunnerMessages(buildPersonaBlock(frontendTools.collectBasePersona()) + buildCharter() + tone + inferred + decision.style + decision.prompt + (extensionHint?.prompt || ""), conversationContext),
+          messages: buildProactiveRunnerMessages(buildPersonaBlock(frontendTools.collectBasePersona()) + buildCharter() + contactStyle + inferred + decision.prompt + (companion?.prompt || "") + (extensionHint?.prompt || ""), conversationContext),
           max_tokens: 200,
           temperature: 0.9,
         }),
       );
       if (environment.quiet || revision !== environment.revision) return false;
-      if (extensionHint && !extensionHint.consume()) return false;
       const text = (completion.choices?.[0]?.message?.content || "").trim();
       if (!text || /^SKIP$/i.test(text)) {
+        companion?.defer();
         console.log("[presence] 她决定这轮不说话（SKIP）");
         return false;
       }
@@ -3385,19 +3416,34 @@ app.whenReady().then(async () => {
       const speech = text.replace(/^["「『](.*)["」』]$/u, "$1").trim();
       if (!speech) return false;
       // 带情绪标签 wave（打招呼/主动搭话），表现层先播 wave 再说话
-      const fresh = await loadHistory(6);
+      const fresh = await loadHistory(500);
       if (revision !== environment.revision || (chat?.getSessionId() || "") !== sessionId) return false;
-      const freshSignal = environment.ownerSignal(fresh.map(row => ({ role: row.role, at: row.timestamp, content: row.content })));
+      const updated = environment.ownerState(fresh, { settings: decision.state, mood, behavior: currentBehavior(), ownerLocal: isOwnerLocal });
+      if (!stillAppropriate(state, updated, !!inferred || !!companion, !!extensionHint)) return false;
       const finalVerdict = decideOutreach({
         event: { source: "presence", kind: "presence-delivery", privacy: "owner-private" },
         audience, ...presenceSchedule.presenceDecisionContext(Date.now()),
         deviceQuiet: environment.quiet,
-        ownerQuiet: freshSignal === "quiet",
+        ownerQuiet: updated.ownerQuiet,
         moodQuiet: mood === "quiet",
         careBlocked: decision.blocked ? (decision.state.reason || true) : false,
       });
       if (!finalVerdict.allowed) return false;
-      return decision.deliver(fresh, () => ensureChatSessionService().injectProactiveMessage(speech, "wave"));
+      const sendCompanion = () => {
+        if (companion && relationOwner !== getOwnerKey()) return false;
+        if (extensionHint && !extensionHint.consume()) return false;
+        const owner = getOwnerKey();
+        for (const st of adapterManager?.list() || []) {
+          if (st.type !== "qqofficial" || st.config?.wakeup !== true || st.ownerAccount !== owner) continue;
+          const bot = getAdapter(st.id);
+          if (!(bot instanceof QQOfficialAdapter)) continue;
+          const send = bot.prepareWakeup(owner, speech, () => revision === environment.revision &&
+            (chat?.getSessionId() || "") === sessionId && owner === getOwnerKey() && getAdapter(st.id) === bot);
+          if (send) return send();
+        }
+        return ensureChatSessionService().injectProactiveMessage(speech, "wave");
+      };
+      return await decision.deliver(fresh, () => companion ? companion.deliver(speech, sendCompanion) : sendCompanion());
     } catch (e) {
       console.warn("[presence] 主动搭话生成失败:", e instanceof Error ? e.message : e);
       return false;
@@ -3472,7 +3518,7 @@ app.whenReady().then(async () => {
   //    和提醒那条路共用同一个回发实现。
   workspaceTask.setPlatformSender(({ sessionId, text, owner }) => {
     // 先试原会话平台（QQ 里建的 → bot-* 会话，回到原窗口）
-    if (pushToPlatformSession(sessionId, text)) return true;
+    if (sessionId.startsWith("bot-")) return pushToPlatformSession(sessionId, text);
     // 网页/桌宠建的任务（本机 UUID 会话）→ 按主人身份键回到她的 QQ 私聊。
     // 只对主人自己的任务做；客人任务不会匹配规范主人键，绝不误投。
     //

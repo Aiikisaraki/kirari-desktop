@@ -6,6 +6,13 @@ import { gate } from "./proactive";
 
 describe("presencePolicy（统一隐私与勿扰）", () => {
     it("只允许已确认的主人私聊", () => {
+        for (const conflict of [
+            { role: "owner", isOwner: false }, { role: "user", trustedLocal: true },
+            { isOwner: true, chatType: "channel" }, { isOwner: true, sessionId: "bot-group:123" },
+        ]) {
+            const audience = { isGroup: false, ...conflict };
+            expect(isOwnerPrivate(audience)).toBe(false);
+        }
         expect(isOwnerPrivate(OWNER_PRIVATE)).toBe(true);
         expect(isOwnerPrivate({ role: "owner", isGroup: false })).toBe(true);
         expect(isOwnerPrivate({ isOwner: true, isGroup: true })).toBe(false);

@@ -1,24 +1,74 @@
 <script setup lang="ts">
 import { onMounted, ref, toRaw } from "vue";
 
-type Fact = { id: number; kind: string; content: string; source: string; epistemic: string; visibility: string; updatedAt: string };
+type Evidence = { sessionId: string; turnId: string };
+type Correction = { id: number; source: string; epistemic: string; sessionId: string | null; turnId: string | null; correctedAt: string };
+const modes = { ongoing: "近期在意的事", interest: "兴趣", shared: "共同经历" };
+type Mode = keyof typeof modes;
+type Relation = { topic: string; mode: Mode; expires: number; status: string };
+const stages: Record<string, string> = { open: "待陪伴", closed: "已结束", sent: "已提起", unknown: "送达待核实", sending: "已尝试发送" };
+const topics = ref<Record<number, string>>({});
+type Fact = { relation?: Relation; active?: boolean; preferenceKey?: string | null; evidence?: Evidence | null; corrections?: Correction[]; id: number; kind: string; content: string; source: string; epistemic: string; visibility: string; updatedAt: string };
 const facts = ref<Fact[]>([]);
 const opened = ref(false);
 const editing = ref<Fact>();
 const draft = ref("");
 const kinds: Record<string, string> = { preference: "偏好", event: "经历", rule: "约定", fact: "事实" };
 
-async function profile(row?: Fact, remove = false) {
+async function profile(row?: Fact, remove = false, relation?: Mode | null) {
     if (remove && !window.confirm("从主人记忆中删除这一条？")) return;
     busy.value = true;
     try {
-        const change = row ? { id: row.id, original: row.content, content: remove ? null : draft.value } : undefined;
+        const change = row && relation !== undefined
+            ? { id: row.id, original: row.content, relation, topic: topics.value[row.id]?.trim() }
+            : row ? { id: row.id, original: row.content, content: remove ? null : draft.value } : undefined;
         facts.value = await (window as unknown as { careApi: { profile(change?: unknown): Promise<Fact[]> } }).careApi.profile(change);
+        topics.value = {};
         opened.value = true;
+        choices.value = [];
         editing.value = undefined;
         status.value = "";
+        try {
+            await loadLearned();
+        } catch {
+            status.value = "画像已加载，暂时无法读取本机聊天候选";
+        }
     } catch {
-        status.value = "操作失败，请刷新画像后重试";
+        status.value = relation !== undefined ? "请从非敏感私人记忆中选择 2 至 16 个连续文字或数字" : row?.preferenceKey ? "请保留规则的条件和类型，或刷新画像后重试" : "操作失败，请刷新画像后重试";
+    } finally {
+        busy.value = false;
+    }
+}
+type Choice = { at?: number; days?: number; evidence?: { at: number; quote: string }[]; key: string; quote: string; rule: string };
+const choices = ref<Choice[]>([]);
+const existing = (key: string) => facts.value.find(item => item.preferenceKey === key)?.content ?? null;
+async function getRules(content: string | undefined, semantic: unknown, ignore = false): Promise<Choice[]> {
+    return await (window as unknown as { careApi: { preferences(content: string | undefined, ignore: boolean, semantic: unknown): Promise<Choice[]> } }).careApi.preferences(content, ignore, semantic);
+}
+async function loadLearned() {
+    const pending = await getRules(undefined, "pending");
+    choices.value = pending.filter(item => existing(item.key) !== item.rule);
+}
+async function analyze(item?: Choice, ignore = false) {
+    busy.value = true;
+    try {
+        const semantic = item ? { key: item.key, at: item.at, rule: item.rule, expected: existing(item.key) } : true;
+        const result = await getRules(item?.quote, semantic, ignore);
+        if (item) {
+            choices.value = choices.value.filter(candidate => candidate.key !== item.key);
+            if (!ignore) {
+                const remaining = choices.value;
+                await profile();
+                choices.value.push(...remaining.filter(c => !c.at && !choices.value.some(other => other.key === c.key)));
+            }
+        } else {
+            choices.value = [...choices.value.filter(c => c.at), ...result.filter(candidate =>
+                existing(candidate.key) !== candidate.rule && !choices.value.some(c => c.at && c.key === candidate.key))];
+            status.value = choices.value.length ? "" : "没有新的交流规则";
+        }
+    } catch {
+        choices.value = [];
+        status.value = "请刷新画像并重新识别，或检查分析模型配置";
     } finally {
         busy.value = false;
     }
@@ -42,19 +92,40 @@ async function preferences(content?: string, ignore = false) {
     }
 }
 const options = {
+    relationships: "对话后学习长期话题和进展，关闭后清除记录",
+    routines: "学习近 28 天的作息和关心反馈，关闭时清除统计",
+    deviceScenes: "感知设备闲置和 Windows 前台全屏、会议应用，适时暂停主动联系",
+    shareScenes: "作为叶子时向中心分享场景类别（含专注、锁屏和闲置）",
     rhythm: "参考近 28 天的常用聊天时段",
     follow: "跟进我明确请她稍后问起的事",
     implicit: "允许模型从近 7 天最多 24 条主人发言中判断日常事项是否适合跟进",
     afterChat: "对话后合并分析最近 16 条消息，按已开启的功能处理",
     learnFeedback: "根据我对刚才主动关心的明确评价调整联系节奏",
-    suggestions: "对话后提取偏好候选，确认后才写入主人画像",
+    suggestions: "对话后学习偏好，合适时在本机聊天确认，也可在画像里处理",
     semanticMood: "允许模型结合近一小时的发言判断情绪变化（需开启语气调整）",
     gentle: "根据我表达的疲惫或低落调整语气",
     events: "聊天时考虑相关的扩展和组网变化",
     sparse: "低频模式（两次主动联系至少间隔 12 小时）",
 };
-type Preferences = Record<keyof typeof options, boolean> & { reactions: number; analysisModel: number; items: { topic: string; at: number; due: number; until: number }[]; response: string; gap: number; reason: string; checked: number };
+const stageNames: Record<string, string> = { started: "开始", progress: "推进中", blocked: "遇到困难", paused: "暂停", done: "完成", dropped: "放弃" };
+type Thread = { topic: string; at: number; asked: number; history: { stage: string; at: number }[] };
+type Preferences = Record<keyof typeof options, boolean> & { threads: Thread[]; reactions: number; analysisModel: number; items: { topic: string; at: number; due: number; until: number }[]; response: string; gap: number; reason: string; checked: number };
 const form = ref<Preferences>();
+async function forgetThread(entry: Thread) {
+    if (!form.value) return;
+    busy.value = true;
+    try {
+        const data = { forgetThread: entry.topic, at: entry.at };
+        const next: Preferences = await (window as unknown as { careApi: { settings(input: unknown): Promise<Preferences> } }).careApi.settings(data);
+        form.value.threads = next.threads;
+        form.value.items = next.items;
+        status.value = "已清除话题和对应的待跟进事项";
+    } catch {
+        status.value = "话题已变化，请重新打开设置";
+    } finally {
+        busy.value = false;
+    }
+}
 async function dismiss(at: number) {
     if (!form.value) return;
     busy.value = true;
@@ -70,12 +141,33 @@ async function dismiss(at: number) {
 }
 const busy = ref(false);
 const status = ref("");
+type Routine = { slot: string; summary: string; defer: boolean };
+const routines = ref<Routine[]>([]);
+async function loadRoutines(reset?: string) {
+    if (reset && !window.confirm(reset === "*" ? "清除所有作息统计？" : "清除这个时段的统计，重新观察？")) return;
+    const data = { routineSummary: true, reset };
+    busy.value = true;
+    try {
+        routines.value = await (window as unknown as { careApi: { settings(input: unknown): Promise<Routine[]> } }).careApi.settings(data);
+        if (reset) status.value = "已清除所选统计";
+    } catch {
+        status.value = "作息统计读取失败";
+    } finally {
+        busy.value = false;
+    }
+}
 async function sync(save = false) {
     busy.value = true;
     try {
         const data = save ? { ...toRaw(form.value) } : undefined;
         form.value = await (window as unknown as { careApi: { settings(input?: unknown): Promise<Preferences> } }).careApi.settings(data);
+        if (save && (!form.value?.afterChat || !form.value?.suggestions)) {
+            choices.value = choices.value.filter(item => !item.at);
+            suggestions.value = [];
+        }
         status.value = save ? "已保存" : "";
+        if (form.value?.routines) await loadRoutines();
+        else routines.value = [];
     } catch {
         status.value = "读写失败，请检查设置和文件权限";
     } finally {
@@ -127,15 +219,56 @@ onMounted(async () => {
                 {{ item.topic }} · 最早 {{ new Date(item.due).toLocaleString() }}
                 <button type="button" :disabled="busy" @click="dismiss(item.at)">取消跟进</button>
             </div>
+            <details v-if="form.relationships">
+                <summary>近期关注的话题 · {{ form.threads?.length || 0 }}</summary>
+                <p>开启对话后分析后记录话题和进展，最多保留 60 天。开启隐含事项跟进后，可在跨日提及后主动关心。</p>
+                <article v-for="entry in form.threads" :key="entry.topic">
+                    <strong>{{ entry.topic }}</strong>
+                    <p v-for="event in entry.history" :key="event.at">{{ new Date(event.at).toLocaleString() }} · {{ stageNames[event.stage] }}</p>
+                    <p v-if="entry.asked">最近关心于 {{ new Date(entry.asked).toLocaleString() }}</p>
+                    <button type="button" :disabled="busy" @click="forgetThread(entry)">忘记此话题</button>
+                </article>
+            </details>
+            <details v-if="form.routines">
+                <summary>生活规律 · 最近 28 天</summary>
+                <p>按本机时间分工作日和周末统计。设备线索每 5 分钟采样，同一时段累计 3 次才计入一天。</p>
+                <button type="button" :disabled="busy" @click="loadRoutines()">刷新统计</button>
+                <button v-if="routines.length" type="button" :disabled="busy" @click="loadRoutines('*')">全部清除</button>
+                <p v-else>开启并保存后，等待新的对话或设备线索。</p>
+                <article v-for="row in routines" :key="row.slot">
+                    <strong>{{ row.slot }}</strong>
+                    <p>{{ row.summary }}</p>
+                    <p v-if="row.defer">该时段暂缓普通主动联系</p>
+                    <button type="button" :disabled="busy" @click="loadRoutines(row.slot)">清除此时段</button>
+                </article>
+            </details>
             <p v-if="form.checked">最近判断 · {{ new Date(form.checked).toLocaleString() }} · {{ form.reason }}</p>
             <p>说「以后少提醒我」可开启低频模式。说「恢复正常提醒」可关闭。</p>
             <button type="button" class="sk-btn" :disabled="busy || !Number.isInteger(form.gap) || form.gap < 0 || form.gap > 180" @click="sync(true)">保存关心偏好</button>
         </template>
-        <button type="button" class="sk-btn" :disabled="busy" @click="profile()">{{ opened ? "刷新画像" : "查看主人画像" }}</button>
+        <button type="button" class="sk-btn" :disabled="busy" @click="profile()">{{ opened ? "刷新画像" : "她认识的我" }}</button>
         <template v-if="opened">
-            <button type="button" :disabled="busy" @click="opened = false; suggestions = []; facts = []; editing = undefined; draft = ''">收起画像</button>
+            <button type="button" :disabled="busy" @click="opened = false; choices = []; suggestions = []; facts = []; editing = undefined; draft = ''">收起画像</button>
             <p>优先显示对话后生成的候选。没有候选时，从最近 60 条聊天中选取最多 20 条主人发言交给认知模型。</p>
             <button type="button" :disabled="busy" @click="preferences()">提取偏好</button>
+            <button type="button" :disabled="busy" @click="analyze()">识别交流规则</button>
+            <p>识别时会将近期本机聊天中筛选出的主人原话发送给分析模型。逐条确认后生效。</p>
+            <p>按运行设备时间，工作日为周一至周五，白天为 08:00–18:00，晚上为 18:00–24:00。</p>
+            <article v-for="item in choices" :key="item.key">
+                <template v-if="item.evidence">
+                    <strong>{{ existing(item.key) ? "偏好可能有变化" : "待确认的交流偏好" }}</strong>
+                    <details>
+                        <summary>{{ item.days && item.days > 1 ? "多日重复表达" : "短期观察" }} · 近七天可核对 {{ item.evidence.length }} 条原话</summary>
+                        <p v-for="entry in item.evidence" :key="entry.at">{{ new Date(entry.at).toLocaleString() }} · {{ entry.quote }}</p>
+                    </details>
+                </template>
+                <p>原话「{{ item.quote }}」</p>
+                <p v-if="existing(item.key)">将替换「{{ existing(item.key) }}」</p>
+                <strong>{{ item.rule }}</strong>
+                <button type="button" :disabled="busy" @click="analyze(item)">确认应用</button>
+                <button v-if="item.at" type="button" :disabled="busy" @click="analyze(item, true)">忽略这组证据</button>
+                <button v-else type="button" :disabled="busy" @click="choices = choices.filter(c => c.key !== item.key)">本次跳过</button>
+            </article>
             <article v-for="item in suggestions" :key="item">
                 <div>{{ item }}</div>
                 <button type="button" :disabled="busy" @click="preferences(item)">记住这条</button>
@@ -143,14 +276,38 @@ onMounted(async () => {
             </article>
             <p v-if="!facts.length">目前没有主人记忆。</p>
             <article v-for="item in facts" :key="item.id">
-                <p>{{ kinds[item.kind] || item.kind }} · {{ item.source === 'owner_edit' ? '主人修正' : item.source }} · {{ item.epistemic }} · {{ item.updatedAt }}</p>
+                <p>{{ item.preferenceKey ? "交流规则" : kinds[item.kind] || item.kind }} · {{ item.source === 'owner_edit' ? '主人修正' : item.source }} · {{ item.epistemic }} · {{ item.updatedAt }}</p>
+                <p v-if="item.preferenceKey">{{ item.active ? "当前生效" : "当前未生效" }}</p>
+                <p v-if="item.evidence">来源会话 {{ item.evidence.sessionId }} · 来源编号 {{ item.evidence.turnId }}</p>
+                <details v-if="item.corrections?.length">
+                    <summary>更正记录</summary>
+                    <ul>
+                        <li v-for="entry in item.corrections" :key="entry.id">
+                            {{ entry.correctedAt }} · 原来源 {{ entry.source }} · {{ entry.epistemic }}
+                            <span v-if="entry.turnId"> · 会话 {{ entry.sessionId }} · 来源编号 {{ entry.turnId }}</span>
+                        </li>
+                    </ul>
+                </details>
                 <template v-if="editing?.id === item.id">
+                    <p v-if="item.preferenceKey">保留原条件和类型。可改为发文字 / 发语音、叫我加昵称、听我说就好 / 多安慰我 / 多给我建议 / 自然点就好。</p>
                     <textarea v-model="draft" rows="3" maxlength="2000" aria-label="修正记忆" />
                     <button :disabled="busy || !draft.trim()" @click="profile(item)">保存修正</button>
                     <button :disabled="busy" @click="editing = undefined">取消</button>
                 </template>
                 <template v-else>
                     <div>{{ item.content }}</div>
+                    <div v-if="item.relation">
+                        {{ modes[item.relation.mode] }} · {{ item.relation.topic }} ·
+                        {{ item.relation.status === 'open' && item.relation.expires <= Date.now() ? '已到期' : stages[item.relation.status] }}
+                        <button type="button" :disabled="busy" @click="profile(item, false, null)">移除陪伴话题</button>
+                    </div>
+                    <details v-else-if="!item.preferenceKey && item.visibility === 'private' && item.epistemic === 'fact'">
+                        <summary>允许在主人私聊中主动提起一次</summary>
+                        <p>选取记忆中的短话题。至少一天后才会考虑，近期事项、兴趣、共同经历分别保留 30、60、90 天。</p>
+                        <input v-model="topics[item.id]" maxlength="16" placeholder="原文中的 2–16 个字" aria-label="陪伴话题" />
+                        <button v-for="(name, mode) in modes" :key="mode" type="button"
+                            :disabled="busy || !topics[item.id]?.trim()" @click="profile(item, false, mode)">{{ name }}</button>
+                    </details>
                     <button :disabled="busy" @click="editing = item; draft = item.content">修正</button>
                     <button :disabled="busy" @click="profile(item, true)">删除</button>
                 </template>

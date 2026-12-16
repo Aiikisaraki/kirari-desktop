@@ -36,6 +36,8 @@ async function dispatch(args: any, ctx: any = {}): Promise<string> {
     }
     return selfOps.update(args?.fields, {
         sessionId: ctx.sessionId,
+        chatType: ctx.chatType,
+        isGroup: ctx.isGroup,
         uid: ctx.uid,
         origin: ctx.origin,
         role: ctx.role,

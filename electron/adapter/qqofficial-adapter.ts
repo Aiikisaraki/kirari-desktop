@@ -1,3 +1,8 @@
+import { qqParts, describeParts } from "./incomingMedia";
+import { QQHistory, quotedIndex } from "./lifecycle";
+import { WakeupLedger } from "./wakeup";
+import { SocialDecoder } from "./protocols";
+import { qqEventTime, qqReference, sendQQ, type Receipt } from "./delivery";
 import { BotAdapter } from "./bot-adapter";
 import type { BotIncoming, BotOutgoing, QQOfficialConfig } from "./types";
 
@@ -13,7 +18,7 @@ const TOKEN_URLS = [
   "https://bots.qq.com/app/getAppAccessToken", // 备用域名
 ];
 const GATEWAY_URL = "https://api.bot.qq.com/gateway/bot";
-const OPENAPI_BASE = "https://api.bot.qq.com/v2";
+
 const TOKEN_REFRESH_AHEAD_MS = 60_000;
 const RECONNECT_DELAY_MS = 5_000;
 const DEDUP_LIMIT = 500;
@@ -23,8 +28,11 @@ class QQTokenExpiredError extends Error {}
 
 // 发消息所需的上下文（无法放进 BotIncoming 的字段，用 WeakMap 随消息对象一起传递）。
 type SendContext = {
+  management?: boolean;
+  reference?: string;
+  receivedAt: number;
   msgId: string;
-  apiType: "user" | "group" | "channel";
+  apiType: "user" | "group" | "channel" | "dm";
   targetId: string;
 };
 
@@ -40,6 +48,7 @@ export class QQOfficialAdapter extends BotAdapter {
 
   private lastSeq: number | null = null; // 心跳里携带的最后收到的 s
   private seenMessages = new Map<string, true>(); // id+msg_seq 去重，最多保留 500 个（插入序即 FIFO）
+  private history = new QQHistory();
   private sendContexts = new WeakMap<BotIncoming, SendContext>();
 
   connect(): void {
@@ -95,12 +104,12 @@ export class QQOfficialAdapter extends BotAdapter {
     this.ws = ws;
     ws.onopen = () => {
       if (ws !== this.ws) return;
-      this.setConnected(true);
+      this.setConnected(false);
       this.setError("");
       console.log(`[qqofficial] 事件 WS 已连接`);
     };
     // 把首次拿到的 token 传进 handler，Hello 时用当前 token（可能已被提前刷新）发 Identify
-    ws.onmessage = (ev: { data: string }) => this.handleFrame(ev.data, token);
+    ws.onmessage = (ev: { data: string }) => { if (ws === this.ws) this.handleFrame(ev.data, token); };
     ws.onclose = () => {
       if (ws !== this.ws) return;
       this.stopHeartbeat();
@@ -244,6 +253,8 @@ export class QQOfficialAdapter extends BotAdapter {
       const n = Number(frame.s);
       if (Number.isFinite(n)) this.lastSeq = n;
     }
+    const notice = this.notices.decode(this.id, frame);
+    if (notice) return this.emitNotice(notice);
     this.handleEvent(String(frame.t || ""), frame.d || {});
   }
 
@@ -299,8 +310,11 @@ export class QQOfficialAdapter extends BotAdapter {
     return false;
   }
 
+  private readonly notices = new SocialDecoder("qqofficial");
+
   private handleEvent(t: string, d: any): void {
     if (t === "READY") {
+      this.setConnected(true);
       console.log("[qqofficial] 会话已就绪 READY");
       return;
     }
@@ -312,7 +326,7 @@ export class QQOfficialAdapter extends BotAdapter {
     let targetId = "";
 
     if (t === "C2C_MESSAGE_CREATE") {
-      senderId = String(d.user_openid ?? "");
+      senderId = String(d.author?.user_openid || d.user_openid || d.author?.id || "");
       conversationKey = `private:${senderId}`;
       apiType = "user";
       targetId = senderId;
@@ -334,31 +348,23 @@ export class QQOfficialAdapter extends BotAdapter {
     } else if (t === "DIRECT_MESSAGE_CREATE") {
       senderId = String(d.author?.id ?? "");
       const guildId = String(d.guild_id ?? "");
-      replyGroupId = String(d.channel_id ?? "");
+      replyGroupId = guildId;
       conversationKey = `dm:${guildId}:${senderId}`;
       isGroup = true;
-      apiType = "channel";
-      targetId = replyGroupId;
+      apiType = "dm";
+      targetId = guildId;
     } else {
       return; // 其他事件忽略
     }
-    if (!senderId || !targetId) return;
+    if (!senderId || !targetId || !String(d.id ?? "").trim()) return;
 
     if (this.isDuplicate(d)) {
       console.log(`[qqofficial] 重复消息已忽略 t=${t} id=${d.id ?? "-"} seq=${d.msg_seq ?? "-"}`);
       return;
     }
 
-    const text = typeof d.content === "string" ? d.content.trim() : "";
-    const images: string[] = [];
-    if (Array.isArray(d.attachments)) {
-      for (const att of d.attachments) {
-        const url = typeof att?.url === "string" ? att.url : "";
-        const contentType = typeof att?.content_type === "string" ? att.content_type : "";
-        if (url && contentType.startsWith("image/")) images.push(url);
-      }
-    }
-    // 空文本但有图片也放行；两者都空才忽略
+    const { images, parts } = qqParts(d.attachments);
+    const text = describeParts(typeof d.content === "string" ? d.content.trim() : "", parts);
     if (!text && images.length === 0) return;
 
     const incoming: BotIncoming = {
@@ -367,70 +373,75 @@ export class QQOfficialAdapter extends BotAdapter {
       conversationKey,
       replyGroupId,
       text,
-      images,
+      images, parts,
       isGroup,
     };
     // 记录回发上下文：被动消息必须带触发它的事件 id
-    this.sendContexts.set(incoming, { msgId: String(d.id ?? ""), apiType, targetId });
+    this.sendContexts.set(incoming, { receivedAt: qqEventTime(d.timestamp), reference: qqReference(d), msgId: String(d.id ?? ""), apiType, targetId });
     console.log(
-      `[qqofficial] 收到消息事件 t=${t} sender=${senderId} text="${text}" images=${images.length}`,
+      `[qqofficial] 收到消息事件 t=${t} sender=${senderId} images=${images.length}`,
     );
+    if (apiType === "user" && senderId === this.ownerAccount) {
+      const cfg = this.config.config;
+      const valid = () => !this.disposed && this.ownerAccount === senderId && this.config.config === cfg;
+      const command = this.history.command(text, String(cfg.appId || ""), senderId, quotedIndex(d),
+        () => this.fetchAccessToken(), valid, () => this.forceTokenRefresh("OpenAPI Token 失效"));
+      if (command) {
+        this.sendContexts.get(incoming)!.management = true;
+        void command.then(async reply => {
+          if (valid()) await this.sendMessage(incoming, { text: reply, images: [] });
+        }).catch(() => console.warn("[qq] 消息管理结果回发失败"));
+        return;
+      }
+      try { this.ledger()?.observe(qqEventTime(d.timestamp)); }
+      catch { console.warn("[qq] 无法保存主人互动时间"); }
+    }
+    incoming.qqContext = this.history.context({ app: String(this.config.config.appId || ""),
+      scene: apiType === "user" ? "c2c" : apiType, target: targetId, participant: senderId },
+      text, qqReference(d), quotedIndex(d));
+    if (apiType === "user" || apiType === "group") incoming.replyId = qqReference(d);
+    if (apiType === "user") incoming.recentStatus = () =>
+      this.history.status(String(this.config.config.appId || ""), "c2c", senderId);
     this.emitMessage(incoming);
   }
 
-  async sendMessage(target: BotIncoming, outgoing: BotOutgoing): Promise<void> {
+  wakeupRoot?: string;
+
+  private ledger() {
+    const cfg = this.config.config;
+    if (cfg.wakeup !== true || !this.wakeupRoot || !this.ownerAccount || !cfg.appId) return;
+    return new WakeupLedger(this.wakeupRoot, String(cfg.appId), this.ownerAccount);
+  }
+
+  prepareWakeup(owner: string, text: string, valid: () => boolean) {
+    const ledger = this.ledger();
+    const slot = ledger?.available();
+    if (!slot || !ledger || !owner || owner !== this.ownerAccount || !this.isConnected) return;
+    const cfg = this.config.config;
+    return async () => {
+      const token = await this.fetchAccessToken();
+      await sendQQ("c2c", owner, undefined, { text, proactive: true }, token,
+        () => this.forceTokenRefresh("OpenAPI Token 失效"), undefined, {
+          history: this.history, appId: String(cfg.appId), verified: cfg.verified === true,
+          claimWakeup: () => valid() && this.isConnected && !this.disposed && cfg === this.config.config &&
+            cfg.wakeup === true && this.ownerAccount === owner && ledger.claim(slot.at),
+        });
+      return true;
+    };
+  }
+
+  async sendMessage(target: BotIncoming, outgoing: BotOutgoing): Promise<Receipt> {
     const ctx = this.sendContexts.get(target);
+    const cfg = this.config.config;
+    const policy = { participant: target.senderId, history: ctx?.management ? undefined : this.history, appId: String(cfg.appId || ""), verified: cfg.verified === true, receivedAt: ctx?.receivedAt };
+    if (outgoing.proactive) {
+      if (ctx || !this.delivery.canPush) throw new Error("QQ 主动发送上下文冲突或连接未就绪");
+      return sendQQ(target.isGroup ? "group" : "c2c", target.isGroup ? target.replyGroupId || "" : target.senderId,
+        undefined, outgoing, await this.fetchAccessToken(), () => this.forceTokenRefresh("OpenAPI Token 失效"), undefined, policy);
+    }
     if (!ctx) throw new Error("QQ 官方适配器缺少消息发送上下文");
-
-    let token: string;
-    try {
-      token = await this.fetchAccessToken();
-    } catch (e) {
-      throw new Error(`获取 AccessToken 失败: ${e instanceof Error ? e.message : String(e)}`);
-    }
-
-    // 第一版只发文本：http(s) 图片 URL 追加到文本末尾，其余图片暂不支持上传
-    let content = outgoing.text || "";
-    for (const img of outgoing.images || []) {
-      const s = String(img).trim();
-      if (/^https?:\/\//i.test(s)) {
-        content += `\n${s}`;
-      } else {
-        console.warn("[qqofficial] 暂不支持图片上传，已跳过非 http(s) 图片");
-      }
-    }
-    if (!content) {
-      console.warn("[qqofficial] 回复内容为空，跳过发送");
-      return;
-    }
-
-    const body: Record<string, unknown> = { msg_type: 0, content };
-    if (ctx.msgId) body.msg_id = ctx.msgId;
-    else console.warn("[qqofficial] 缺少事件 msg_id，被动消息可能被官方拒绝");
-
-    const path =
-      ctx.apiType === "user"
-        ? `users/${encodeURIComponent(ctx.targetId)}/messages`
-        : ctx.apiType === "group"
-          ? `groups/${encodeURIComponent(ctx.targetId)}/messages`
-          : `channels/${encodeURIComponent(ctx.targetId)}/messages`;
-
-    const res = await globalThis.fetch(`${OPENAPI_BASE}/${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `QQBot ${token}` },
-      body: JSON.stringify(body),
-    });
-    const resp: any = await res.json().catch(() => ({}));
-    if (res.status === 401 || Number(resp?.code) === 100016) {
-      this.forceTokenRefresh("OpenAPI Token 失效");
-      throw new Error(`发消息失败: Token 失效 status=${res.status} code=${resp?.code ?? "-"}`);
-    }
-    if (!res.ok || (resp?.code !== undefined && Number(resp.code) !== 0)) {
-      throw new Error(
-        `发消息失败 status=${res.status} code=${resp?.code ?? "-"} message=${resp?.message || ""}`,
-      );
-    }
-    console.log(`[qqofficial] 消息已发送 → ${ctx.apiType}:${ctx.targetId}`);
+    return sendQQ(ctx.apiType === "user" ? "c2c" : ctx.apiType, ctx.targetId, ctx.msgId, outgoing,
+      await this.fetchAccessToken(), () => this.forceTokenRefresh("OpenAPI Token 失效"), outgoing.quote === false ? undefined : ctx.reference, policy);
   }
 
   // token 失效：清空 token 与定时器、关闭当前连接，5s 后重连（重连会重新取 token）

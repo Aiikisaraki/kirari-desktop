@@ -26,6 +26,8 @@ export interface OneBotConfig {
 export interface QQOfficialConfig {
   appId: string;
   clientSecret: string;
+  verified?: boolean;
+  wakeup?: boolean;
   eventWsUrl?: string; // 事件 WS（预留，第二阶段）
 }
 export type AdapterConfigPayload = OneBotConfig | QQOfficialConfig;
@@ -40,6 +42,7 @@ export interface AdapterConfig {
 }
 
 export interface AdapterStatus {
+  delivery: ReturnType<typeof import("./delivery").deliveryCapabilities>;
   id: string;
   name: string;
   type: BotAdapterType;
@@ -53,6 +56,10 @@ export interface AdapterStatus {
 
 // 适配器 → 后端 的统一入站消息
 export interface BotIncoming {
+  parts?: import("./incomingMedia").IncomingPart[];
+  qqContext?: string;
+  replyId?: string;
+  recentStatus?: () => string;
   adapterId: string;
   senderId: string; // 发送者协议端ID（QQ号）
   conversationKey: string; // 记忆/session 键（私聊=私聊ID；群=群号:用户ID）
@@ -83,9 +90,12 @@ export interface BotOutgoingAudio {
 
 // 后端 → 适配器 的统一出站消息
 export interface BotOutgoing {
+  proactive?: boolean;
+  quote?: boolean;
+  files?: { name: string; source: string; kind: "video" | "file" }[];
   text: string;
   images: string[];
-  audio?: BotOutgoingAudio;
+  audio?: BotOutgoingAudio | { dataUrl: string };
 }
 
 /**

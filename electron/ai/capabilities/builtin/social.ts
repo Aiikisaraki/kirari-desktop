@@ -1,3 +1,4 @@
+import { privateToolOwner } from "../../presence/presencePolicy";
 // 内置能力：social —— 她对自己人际环境和所处场合的认知（与核心版对称）。
 //
 // 用户 2026-11-19 原话：
@@ -81,6 +82,9 @@ function humanCount(n: number | null | undefined): string {
 
 async function dispatch(args: any = {}, ctx: any = {}): Promise<string> {
     const action = String(args?.action || "").toLowerCase();
+    if (["friends", "groups", "members", "events", "who", "group", "refresh"].includes(action) && !privateToolOwner(ctx)) {
+        return "仅限主人私聊查询或刷新联系人和群组详情。";
+    }
     const adapterId = args?.adapterId ? String(args.adapterId) : adapterFromSession(ctx?.sessionId);
     // limit 缺省 = 不截断（0）。注意别写成 Math.max(1, Number(...)||0)，
     // 那会让"没传 limit"变成 1，查询只剩一条。
@@ -89,6 +93,9 @@ async function dispatch(args: any = {}, ctx: any = {}): Promise<string> {
     try {
         if (action === "overview") {
             const o = await storage.socialOverview(adapterId || null);
+            if (!o.groups && !o.contacts && o.events) {
+                return `记录到的环境事件：${o.events} 条。未获取通讯录，群和好友总数未知。`;
+            }
             if (!o.groups && !o.contacts && !o.events) {
                 return (
                     "协议端还没同步过社交环境（可能没连上，或这个适配器不支持查群/好友）。" +
@@ -233,17 +240,12 @@ async function dispatch(args: any = {}, ctx: any = {}): Promise<string> {
 
         if (action === "refresh") {
             // 主动去协议端重新拉一遍。适配器实例由 adapter-manager 持有。
-            // 惰性 require：见文件头注释（避免启动期把适配器链路拖进能力注册）。
-            let adapterManager: any = null;
-            try {
-                // eslint-disable-next-line @typescript-eslint/no-var-requires
-                adapterManager = require("../../../adapter/adapter-manager");
-            } catch (e) {
-                return `error: 拿不到适配器管理器（${e instanceof Error ? e.message : String(e)}）`;
-            }
+            const adapterManager = await import("../../../adapter/adapter-manager");
             const inst = adapterManager?.getAdapter ? adapterManager.getAdapter(adapterId || undefined) : null;
             if (!inst) return `error: 现在没有在运行的适配器${adapterId ? `（${adapterId}）` : ""}，没法刷新。`;
-            const r = await social.syncAdapter(inst as any, (inst as any).config || {});
+            if (!inst.delivery.directory) return "error: 这个协议端未提供通讯录同步，只能查询已记录的社交事件。";
+            if (!inst.delivery.canRefresh) return "error: 协议端未就绪，不能刷新通讯录。";
+            const r = await social.syncAdapter(inst as any, (inst as any).config?.config || {});
             if (!r.ok) {
                 return `error: 刷新失败（${r.reason === "unsupported" ? "这个适配器不支持查群/好友" : r.reason}）。`;
             }

@@ -1,3 +1,5 @@
+import { environment } from "../../environment";
+import { matchesPreference, ownerBehavior } from "../../ownerState";
 // electron/ai/db/storage.ts
 // 本地持久化：对话记录 / 位置记忆 / 每日简报。
 //
@@ -92,6 +94,54 @@ function migrateMemoryColumns(): void {
     }
     // 这条信息是谁提供的（平台账号）。用于回答"你听谁说的"。
     if (!cols.includes("claimed_by")) db.exec("ALTER TABLE memories ADD COLUMN claimed_by TEXT");
+    if (!cols.includes("evidence_turn_id")) db.exec("ALTER TABLE memories ADD COLUMN evidence_turn_id TEXT");
+    if (!cols.includes("preference_key")) db.exec("ALTER TABLE memories ADD COLUMN preference_key TEXT");
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS owner_topics (
+      id INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL, mode TEXT NOT NULL, topic TEXT NOT NULL,
+      since INTEGER NOT NULL, expires INTEGER NOT NULL, status TEXT NOT NULL, retry_at INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TRIGGER IF NOT EXISTS invalidate_owner_topic AFTER UPDATE OF content,visibility,epistemic,subject,deleted,preference_key ON memories
+  BEGIN DELETE FROM owner_topics WHERE id=OLD.id; END;
+  CREATE TRIGGER IF NOT EXISTS delete_owner_topic AFTER DELETE ON memories
+  BEGIN DELETE FROM owner_topics WHERE id=OLD.id; END;
+  CREATE TABLE IF NOT EXISTS owner_availability (kind TEXT PRIMARY KEY, until_ms INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS owner_daily_preferences (key TEXT PRIMARY KEY, day TEXT NOT NULL, content TEXT NOT NULL);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_owner_preference_key ON memories(preference_key)
+        WHERE subject = 'owner::local' AND deleted = 0 AND preference_key IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS memory_corrections (
+        id INTEGER PRIMARY KEY,
+        memory_id INTEGER NOT NULL,
+        previous_source TEXT,
+        previous_epistemic TEXT,
+        previous_session TEXT,
+        previous_turn_id TEXT,
+        corrected_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_memory_corrections_memory ON memory_corrections(memory_id, id);
+      CREATE TRIGGER IF NOT EXISTS record_owner_memory_correction
+        AFTER UPDATE OF evidence_turn_id ON memories
+        WHEN OLD.subject = 'owner::local' AND NEW.source = 'owner_edit'
+        AND (OLD.content <> NEW.content OR OLD.source <> NEW.source OR OLD.evidence_turn_id IS NOT NULL)
+        BEGIN
+          INSERT INTO memory_corrections (memory_id, previous_source, previous_epistemic, previous_session, previous_turn_id)
+          VALUES (OLD.id, OLD.source, OLD.epistemic, OLD.origin_session, OLD.evidence_turn_id);
+        END;
+      CREATE TRIGGER IF NOT EXISTS record_owner_preference_change
+        AFTER UPDATE OF content ON memories
+        WHEN NEW.subject = 'owner::local' AND NEW.preference_key IS NOT NULL
+          AND NEW.source = 'owner' AND OLD.content <> NEW.content
+        BEGIN
+          INSERT INTO memory_corrections (memory_id, previous_source, previous_epistemic, previous_session, previous_turn_id)
+          VALUES (OLD.id, OLD.source, OLD.epistemic, OLD.origin_session, OLD.evidence_turn_id);
+        END;
+      CREATE TRIGGER IF NOT EXISTS forget_owner_memory_corrections
+        AFTER UPDATE OF deleted ON memories
+        WHEN NEW.deleted = 1
+        BEGIN
+          DELETE FROM memory_corrections WHERE memory_id = NEW.id;
+        END;
+    `);
     // 索引放在补列之后建，两种结构都能成功
     db.exec("CREATE INDEX IF NOT EXISTS idx_memories_about ON memories(about_person, deleted)");
 }
@@ -766,6 +816,8 @@ export type MemoryRow = {
     epistemic?: string;
     /** 这条信息是谁提供的（平台账号）。用于"你听谁说的"。 */
     claimedBy?: string | null;
+    preferenceKey?: string | null;
+    evidenceTurnId?: string | null;
     importance: number;
     hits: number;
     lastHitAt: string | null;
@@ -784,6 +836,8 @@ type RawMemoryRow = {
     source: string;
     epistemic?: string | null;
     claimed_by?: string | null;
+    preference_key?: string | null;
+    evidence_turn_id?: string | null;
     importance: number;
     hits: number;
     last_hit_at: string | null;
@@ -804,6 +858,8 @@ function mapMemoryRow(r: RawMemoryRow): MemoryRow {
         // 可信度轴：老数据没有这列时按 fact 处理（保持既有行为）。
         epistemic: r.epistemic || "fact",
         claimedBy: r.claimed_by || null,
+        evidenceTurnId: r.evidence_turn_id || null,
+        preferenceKey: r.preference_key || null,
         importance: r.importance,
         hits: r.hits,
         lastHitAt: r.last_hit_at,
@@ -825,6 +881,7 @@ export async function addMemory(row: {
     epistemic?: string;
     /** 这条信息是谁提供的（平台账号）。 */
     claimedBy?: string | null;
+    evidenceTurnId?: string | null;
 }): Promise<number | null> {
     const content = String(row.content || "").trim();
     if (!content) return null;
@@ -833,8 +890,8 @@ export async function addMemory(row: {
         : "fact";
     const info = getDb()
         .prepare(
-            `INSERT INTO memories (subject, kind, content, visibility, origin_session, about_person, source, importance, epistemic, claimed_by)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO memories (subject, kind, content, visibility, origin_session, about_person, source, importance, epistemic, claimed_by, evidence_turn_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
             String(row.subject || "global"),
@@ -847,6 +904,7 @@ export async function addMemory(row: {
             Math.min(5, Math.max(1, Number(row.importance) || 3)),
             epistemic,
             row.claimedBy || null,
+            row.evidenceTurnId || null,
         );
     return Number(info.lastInsertRowid);
 }
@@ -873,6 +931,17 @@ export async function findMemoryByContent(subject: string, content: string): Pro
     return row ? mapMemoryRow(row) : null;
 }
 
+export function currentBehavior(input?: { text: string; sessionId: string; turnId: string; expected?: string | null }, now = new Date()) {
+    return ownerBehavior(getDb(), input, now, undefined, environment.conditions(input?.text, now.getTime()));
+}
+
+export function memoryCorrections(id: number) {
+    const db = getDb();
+      return db.prepare(`SELECT id, previous_source AS source, previous_epistemic AS epistemic,
+        previous_session AS sessionId, previous_turn_id AS turnId, corrected_at AS correctedAt
+        FROM memory_corrections WHERE memory_id = ? ORDER BY id DESC LIMIT 20`).all(id);
+}
+
 export function changeOwnerMemory(id: number, original: string, content: string | null, secret: boolean) {
     const db = getDb();
     const where = " WHERE subject = 'owner::local' AND deleted = 0 AND id = ? AND content = ?";
@@ -880,7 +949,9 @@ export function changeOwnerMemory(id: number, original: string, content: string 
         return db.prepare("UPDATE memories SET deleted = 1, updated_at = CURRENT_TIMESTAMP" + where)
             .run(id, original).changes > 0;
     }
-    return db.prepare("UPDATE memories SET content = ?, source = 'owner_edit', epistemic = 'fact', " +
+    const row = db.prepare("SELECT preference_key FROM memories" + where).get(id, original) as { preference_key: string | null } | undefined;
+    if (!row || !matchesPreference(row.preference_key, content) || (row.preference_key && secret)) return false;
+    return db.prepare("UPDATE memories SET content = ?, source = 'owner_edit', epistemic = 'fact', evidence_turn_id = NULL, claimed_by = NULL, " +
         "visibility = CASE WHEN ? = 1 OR visibility = 'secret' THEN 'secret' ELSE 'private' END, " +
         "updated_at = CURRENT_TIMESTAMP" + where).run(content, secret ? 1 : 0, id, original).changes > 0;
 }

@@ -1,3 +1,4 @@
+import { privateToolOwner } from "../../presence/presencePolicy";
 // 插件调用入口：bili_explore（桌宠端兼容层）。
 //
 // B 站专属业务（动作路由、参数校验、互动开关校验、见闻清洗与记忆素材格式、
@@ -100,6 +101,7 @@ const capability: Capability = defineCapability({
 });
 
 async function dispatch(args: any, ctx: any): Promise<any> {
+  if (!privateToolOwner(ctx)) return { ok: false, code: "FORBIDDEN", error: "只有主人能在私聊里让我去 B 站" };
   const a = args || {}; const action = String(a.action || '');
   const bs = readSettings();
   // 总闸：B站功能关掉后，除查看/修改开关外一律拒绝

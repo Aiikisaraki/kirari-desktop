@@ -202,20 +202,20 @@ describe("提醒送达 · 两条腿 + 都失败要告警", () => {
         scheduledJobsService.setPlatformDeliverer(null);
     });
 
-    it("桌面腿送到就够了（本机纯 uuid 会话没有平台通道）", () => {
+    it("桌面腿送到就够了（本机纯 uuid 会话没有平台通道）", async () => {
         const seen: string[] = [];
         scheduledJobsService.setDesktopDeliverer((job) => {
             seen.push(job.payload);
             return true;
         });
-        expect(scheduledJobsService.deliverReminder(makeJob())).toBe(1);
+        expect(await scheduledJobsService.deliverReminder(makeJob())).toBe(1);
         expect(seen).toEqual(["该喝水啦"]);
     });
-    it("桌面没开（返回 false）+ 平台会话也没有 → 0，且要 warn 不再静默", () => {
+    it("桌面没开（返回 false）+ 平台会话也没有 → 0，且要 warn 不再静默", async () => {
         const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
         scheduledJobsService.setDesktopDeliverer(() => false);
         scheduledJobsService.setPlatformDeliverer(() => false);
-        expect(scheduledJobsService.deliverReminder(makeJob())).toBe(0);
+        expect(await scheduledJobsService.deliverReminder(makeJob())).toBe(0);
         const msgs = warn.mock.calls.map((c) => String(c[0])).join("\n");
         // 这条 warn 是「到点了没提醒我」还能被查出来的唯一线索
         expect(msgs).toContain("没有送达任何地方");
@@ -223,7 +223,7 @@ describe("提醒送达 · 两条腿 + 都失败要告警", () => {
         warn.mockRestore();
     });
 
-    it("桌面没开但能回发 QQ 会话 → 算送到了（用户在哪定的就在哪收到）", () => {
+    it("桌面没开但能回发 QQ 会话 → 算送到了（用户在哪定的就在哪收到）", async () => {
         const platform: Array<{ text: string; sessionId: string }> = [];
         scheduledJobsService.setDesktopDeliverer(() => false);
         scheduledJobsService.setPlatformDeliverer(({ text, sessionId }) => {
@@ -231,33 +231,39 @@ describe("提醒送达 · 两条腿 + 都失败要告警", () => {
             return true;
         });
         const job = makeJob({ sessionId: "bot-qq-private:1980308740" });
-        expect(scheduledJobsService.deliverReminder(job)).toBe(1);
+        expect(await scheduledJobsService.deliverReminder(job)).toBe(1);
         expect(platform).toEqual([{ text: "该喝水啦", sessionId: "bot-qq-private:1980308740" }]);
     });
 
-    it("两条腿都有就都走（各算一条通道）", () => {
+    it("两条腿都有就都走（各算一条通道）", async () => {
         scheduledJobsService.setDesktopDeliverer(() => true);
         scheduledJobsService.setPlatformDeliverer(() => true);
-        expect(scheduledJobsService.deliverReminder(makeJob({ sessionId: "bot-qq-private:1" }))).toBe(2);
+        const lookup = vi.spyOn(storage, "getOwnerKeySync").mockReturnValue("1980308740");
+        try {
+            const job = makeJob({ sessionId: "bot-qq-private:1980308740" });
+            expect(await scheduledJobsService.deliverReminder(job)).toBe(1);
+            const owned = { ...job, ownerKey: "1980308740" };
+            expect(await scheduledJobsService.deliverReminder(owned)).toBe(2);
+        } finally { lookup.mockRestore(); }
     });
 
-    it("空内容直接跳过，不去刷通道", () => {
+    it("空内容直接跳过，不去刷通道", async () => {
         const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
         const desktop = vi.fn(() => true);
         scheduledJobsService.setDesktopDeliverer(desktop);
-        expect(scheduledJobsService.deliverReminder(makeJob({ payload: "" }))).toBe(0);
+        expect(await scheduledJobsService.deliverReminder(makeJob({ payload: "" }))).toBe(0);
         expect(desktop).not.toHaveBeenCalled();
         warn.mockRestore();
     });
 
-    it("某条腿抛异常不影响另一条腿", () => {
+    it("某条腿抛异常不影响另一条腿", async () => {
         const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
         scheduledJobsService.setDesktopDeliverer(() => {
             throw new Error("界面还没起来");
         });
         scheduledJobsService.setPlatformDeliverer(() => true);
         // 桌面炸了，平台还是得发出去 —— 否则一个异常就把提醒整个吞了
-        expect(scheduledJobsService.deliverReminder(makeJob({ sessionId: "bot-qq-private:1" }))).toBe(1);
+        expect(await scheduledJobsService.deliverReminder(makeJob({ sessionId: "bot-qq-private:1" }))).toBe(1);
         warn.mockRestore();
     });
 });
@@ -275,6 +281,15 @@ describe("★ 提醒归属：只有这台桌面的人自己的提醒才在桌面
     const FRIEND = "1658359753";
     const jobWith = (ownerKey: unknown) =>
         ({ jobId: "j1", payload: "该喝水啦", sessionId: "x", ownerKey }) as never;
+
+    it("联系人与个人任务没有明确归属时不能回落到主人桌面", () => {
+        for (const sessionId of ["bot-qq-private:123", "workspace:friend:task", "sub::1::job"]) {
+            for (const ownerKey of ["", "_local", FRIEND]) {
+                expect(scheduledJobsService.shouldSpeakOnDesktop({ sessionId, ownerKey } as never, OWNER)).toBe(false);
+            }
+            expect(scheduledJobsService.shouldSpeakOnDesktop({ sessionId, ownerKey: OWNER } as never, OWNER)).toBe(true);
+        }
+    });
 
     it("本机自建的提醒（_local）→ 收", () => {
         expect(scheduledJobsService.shouldSpeakOnDesktop(jobWith("_local"), OWNER)).toBe(true);
@@ -302,7 +317,7 @@ describe("★ 提醒归属：只有这台桌面的人自己的提醒才在桌面
         warn.mockRestore();
     });
 
-    it("★ 朋友的提醒被挡后，平台那条腿仍然要发（提醒不能因此消失）", () => {
+    it("★ 朋友的提醒被挡后，平台那条腿仍然要发（提醒不能因此消失）", async () => {
         const log = vi.spyOn(console, "log").mockImplementation(() => {});
         const desktop = vi.fn(() => true);
         const platform = vi.fn(() => true);
@@ -315,7 +330,7 @@ describe("★ 提醒归属：只有这台桌面的人自己的提醒才在桌面
             ownerKey: FRIEND,
         } as never;
         // 查不到本机主人 → 桌面那条被 fail-closed 挡掉，但平台照发
-        expect(scheduledJobsService.deliverReminder(job)).toBe(1);
+        expect(await scheduledJobsService.deliverReminder(job)).toBe(1);
         expect(desktop).not.toHaveBeenCalled();
         expect(platform).toHaveBeenCalledTimes(1);
         log.mockRestore();

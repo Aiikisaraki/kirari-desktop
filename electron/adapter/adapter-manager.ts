@@ -1,3 +1,10 @@
+import { environment } from "../environment";
+import { inbox, voiceUsage, type SpeechReader } from "./incomingMedia";
+import { getService } from "../extensions/host";
+import { ReplyMedia } from "./media";
+import { ReplyPlan, synthesizeReply } from "./replyPlan";
+import { getTtsService } from "../extensions/contracts/tts";
+import { deliveryCapabilities } from "./delivery";
 import { BotAdapter } from "./bot-adapter";
 import { OneBotAdapter } from "./onebot-adapter";
 import { QQOfficialAdapter } from "./qqofficial-adapter";
@@ -14,6 +21,10 @@ import { buildVoiceOutgoing } from "../extensions/voiceOutgoing";
 let activeManager: AdapterManager | null = null;
 
 /** 取一个正在运行的适配器实例；没有就返回 null（能力层据此给出人话提示）。 */
+export function protocolStatus() {
+  return activeManager?.list();
+}
+
 export function getAdapter(adapterId?: string): BotAdapter | null {
   return activeManager ? activeManager.getAdapter(adapterId) : null;
 }
@@ -30,6 +41,7 @@ export type OwnerSyncMessage = {
 };
 
 export interface AdapterManagerOpts {
+  wakeupRoot?: string;
   /** @deprecated 已废弃：内核跑在本进程内，不再需要后端地址。保留仅为兼容旧调用点。 */
   backendUrl?: string;
   /** @deprecated 已废弃：本机不设账户，不再需要令牌。 */
@@ -78,6 +90,7 @@ export class AdapterManager {
    * 可能还没准备好接受 action 调用。
    */
   private attach(inst: BotAdapter): void {
+    if (inst instanceof QQOfficialAdapter) inst.wakeupRoot = this.opts.wakeupRoot;
     this.instances.set(inst.id, inst);
     if (!this.knownAccounts.has(inst.id)) this.knownAccounts.set(inst.id, new Set());
     inst.on("message", (msg: BotIncoming) => void this.handleIncoming(inst, msg));
@@ -114,13 +127,14 @@ export class AdapterManager {
         targetId: evt.targetId || null,
         detail: evt.detail || null,
       });
-      console.log(`[social] 事件 ${evt.eventType} ${evt.detail || ""}`);
+      console.log(`[social] 事件 ${evt.eventType}`);
     } catch (e: any) {
       console.warn("[social] 事件落库失败（已忽略）:", e?.message || e);
     }
     // 有人进出群 → 过 3 秒重拉成员表（等协议端状态稳定）
     if (evt.groupId && social.affectsMembership(evt.eventType)) {
       setTimeout(() => {
+        if (!inst.delivery.canRefresh || this.instances.get(inst.id) !== inst) return;
         void social
           .refreshGroup(inst as any, String(evt.groupId))
           .catch((e) => console.warn("[social] 刷新群成员失败（已忽略）:", e?.message || e));
@@ -131,7 +145,8 @@ export class AdapterManager {
   /** 取一个正在运行的适配器实例（能力层「刷新」用）。 */
   getAdapter(adapterId?: string): BotAdapter | null {
     if (adapterId) return this.instances.get(adapterId) || null;
-    return this.instances.values().next().value || null;
+    const adapters = [...this.instances.values()];
+    return adapters.find(a => a.delivery.canRefresh) || adapters[0] || null;
   }
 
   private createInstance(cfg: AdapterConfig): BotAdapter | null {
@@ -148,6 +163,7 @@ export class AdapterManager {
         id: cfg.id,
         name: cfg.name,
         type: cfg.type,
+        delivery: deliveryCapabilities(cfg.type, !!inst?.isConnected),
         enabled: cfg.enabled,
         connected: inst ? inst.isConnected : false,
         lastError: inst ? inst.error : "",
@@ -284,7 +300,7 @@ export class AdapterManager {
   }
 
   private async handleIncoming(adapter: BotAdapter, msg: BotIncoming): Promise<void> {
-    console.log(`[adapter] handleIncoming adapter=${adapter.name} sender=${msg.senderId} text="${msg.text}"`);
+    console.log(`[adapter] handleIncoming adapter=${adapter.name}`);
     const accts = this.knownAccounts.get(adapter.id) || new Set<string>();
     const isNew = !accts.has(msg.senderId);
     accts.add(msg.senderId);
@@ -326,32 +342,53 @@ export class AdapterManager {
       });
     }
 
+    const media = this.opts.wakeupRoot ? new ReplyMedia(this.opts.wakeupRoot, adapter.id).scope(
+      () => this.opts.getAdaptersConfig().find(a => a.id === adapter.id), msg) : undefined;
+    const replyPlan = new ReplyPlan({
+      media,
+      usage: isOwner && msg.conversationKey === "private:" + sender ? voiceUsage(adapter, sender, msg.parts) : undefined,
+      inbox: inbox(msg.parts, () => isOwner && msg.conversationKey === "private:" + sender &&
+        this.instances.get(adapter.id) === adapter && adapter.ownerAccount === sender,
+        msg.parts?.some(p => p.kind === "audio") && isOwner ? getService<SpeechReader>("speech.stt") : null,
+        (emotion, text) => environment.observeVoice(emotion, text, () => this.instances.get(adapter.id) === adapter && adapter.ownerAccount === sender)),
+      protocol: adapter.type, group: msg.isGroup, quote: !!msg.replyId,
+      voice: !msg.isGroup && (adapter.type === "onebot" || (adapter.type === "qqofficial" &&
+        isOwner && msg.conversationKey === "private:" + msg.senderId)) && !!getTtsService()?.synthesize,
+      status: msg.recentStatus,
+    });
     const onResp = (resp: PetBackendResponse) => {
-      this.backend.offResponse(sessionId);
       // 语音条：只有装了语音扩展包且策略允许时 buildVoiceOutgoing 才返回音频；
       // 没装扩展包时它立刻返回 null，这里发出的内容与历史行为完全一致。
       // 注意它是 await 的：扩展包停摆最多拖慢 policy.timeoutMs，之后照样发文本。
       void (async () => {
-        const audio = await buildVoiceOutgoing({
+        const audio = replyPlan.voice && adapter.type === "qqofficial"
+          ? await synthesizeReply(getTtsService(), resp.speech, "silk", replyPlan.speed)
+          : replyPlan.voice ? await buildVoiceOutgoing({
           text: resp.speech,
+          speed: replyPlan.speed,
           isGroup: msg.isGroup,
           isOwner,
-        }).catch(() => null);
+        }).catch(() => null) : null;
+        if (this.instances.get(adapter.id) !== adapter) return;
+        const attachment = replyPlan.attachment();
+        if (isOwner && String(adapter.ownerAccount ?? "").trim() !== sender) return;
         await adapter.sendMessage(msg, {
+          ...attachment,
+          quote: replyPlan.quote,
           text: resp.speech,
-          images: resp.images || [],
+          images: attachment?.images || replyPlan.images(resp.images),
           ...(audio ? { audio } : {}),
         });
+        // 主人账号：把宠物回复同步进桌宠聊天框，实现跨端对话可见。
+        if (isOwner && this.opts.pushOwnerMessage) {
+          this.opts.pushOwnerMessage({
+            author: "pet",
+            text: resp.speech,
+            images: attachment?.images || replyPlan.images(resp.images),
+            emotion: typeof resp.emotion === "string" ? resp.emotion : null,
+          });
+        }
       })().catch((e) => console.error(`[adapter] 回发失败 ${adapter.name}:`, e));
-      // 主人账号：把宠物回复同步进桌宠聊天框，实现跨端对话可见。
-      if (isOwner && this.opts.pushOwnerMessage) {
-        this.opts.pushOwnerMessage({
-          author: "pet",
-          text: resp.speech,
-          images: resp.images || [],
-          emotion: typeof resp.emotion === "string" ? resp.emotion : null,
-        });
-      }
     };
     // 群名/人数：消息帧里通常没有，从 social 缓存里补。
     // 没有这一步，「当前场合」段就只剩「一个群里」，她不知道自己身处几十人的什么群，
@@ -370,14 +407,15 @@ export class AdapterManager {
       }
     }
 
-    this.backend.onResponse(sessionId, onResp);
     const ok = await this.backend.send({
+      replyPlan, respond: onResp,
       content: msg.text,
       images: msg.images,
       sessionId,
       locationScope: scope,
       // 场合信息：让她知道在群聊/私聊、对谁说话，从而决定语气松紧与隐私边界。
       scene: {
+        qqContext: msg.qqContext,
         chatType: msg.isGroup ? "group" : "private",
         groupId: msg.replyGroupId || "",
         groupName,
@@ -393,7 +431,6 @@ export class AdapterManager {
     });
     console.log(`[adapter] backend.send → ${ok ? "已发送" : "失败(未连接)"}`);
     if (!ok) {
-      this.backend.offResponse(sessionId);
       console.warn(`[adapter] 后端未连接，丢弃消息 ${adapter.name}`);
     }
     // 仅在「新账号出现」等状态变化时广播，避免每条消息都刷 UI

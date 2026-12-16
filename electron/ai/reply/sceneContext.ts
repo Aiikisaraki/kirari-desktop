@@ -12,6 +12,8 @@ export type SceneChatType = "group" | "private" | "channel" | "dm" | "local";
 
 /** 各入口传进来的场合字段（形状不一，统一在 normalizeScene 收口）。 */
 export interface RawScene {
+    trustedLocal?: boolean;
+    qqContext?: string;
     chatType?: string;
     messageType?: string;
     isGroup?: boolean;

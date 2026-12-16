@@ -149,6 +149,7 @@ contextBridge.exposeInMainWorld("windowApi", {
 
 // 机器人适配器（OneBot / QQ 官方机器人）管理接口
 contextBridge.exposeInMainWorld("botAdapterApi", {
+  media: (request: unknown) => ipcRenderer.invoke("adapter:media", request),
   list: (): Promise<AdapterStatus[]> => ipcRenderer.invoke("adapter:list"),
   add: (cfg: unknown): Promise<AdapterStatus> => ipcRenderer.invoke("adapter:add", cfg),
   update: (id: string, patch: unknown): Promise<AdapterStatus> =>
@@ -226,7 +227,7 @@ contextBridge.exposeInMainWorld("viewerApi", {
 // 路线 A：宿主内置设置页，扩展包只声明贡献。设置窗口用这两个通道：
 //   · listInstalledPacks → 条件导航（装了语音包才显示「语音」页）
 //   · voice* → 音色库下载/删除/进度/打开目录（主进程执行，长任务轮询进度）
-contextBridge.exposeInMainWorld("careApi", { personaSuggestion: (persona: string) => ipcRenderer.invoke("care:persona-suggestion", persona), preferences: (content?: string, ignore?: boolean) => ipcRenderer.invoke("care:preferences", content, ignore), profile: (change?: unknown) => ipcRenderer.invoke("care:profile", change), settings: (input?: unknown) => ipcRenderer.invoke("care:settings", input) });
+contextBridge.exposeInMainWorld("careApi", { personaSuggestion: (persona: string) => ipcRenderer.invoke("care:persona-suggestion", persona), preferences: (content?: string, ignore?: boolean, semantic?: unknown) => ipcRenderer.invoke("care:preferences", content, ignore, semantic), profile: (change?: unknown) => ipcRenderer.invoke("care:profile", change), settings: (input?: unknown) => ipcRenderer.invoke("care:settings", input) });
 contextBridge.exposeInMainWorld("extApi", {
   control: (id: string, action: string) => ipcRenderer.invoke("ext:control", id, action),
   inventory: () => ipcRenderer.invoke("ext:inventory"),

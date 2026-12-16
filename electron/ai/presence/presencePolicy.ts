@@ -12,6 +12,8 @@ export type OutreachSource = "environment" | "presence" | "followup" | "idle" | 
 
 /** 目标会话的身份边界。isGroup 必须显式给出 false 才可能放行。 */
 export type Audience = {
+    sessionId?: string;
+    chatType?: string;
     isOwner?: boolean;
     isGroup?: boolean;
     role?: string | null;
@@ -47,8 +49,22 @@ export type OutreachVerdict = { allowed: boolean; reason: string };
 export const OWNER_PRIVATE: Audience = { isOwner: true, isGroup: false };
 
 /** 会话是否是已确认的主人私聊。缺字段按不满足处理（fail-closed）。 */
+export function nonPrivateScene(ctx: Pick<Audience, "isGroup" | "chatType" | "sessionId">) {
+    return !!ctx.isGroup || /(^|[-:_.])(group|channel|dm):/i.test(String(ctx.sessionId || "")) ||
+        ["group", "channel", "dm"].includes(String(ctx.chatType || "").trim().toLowerCase());
+}
+
+export function conflictingOwner(ctx: Audience) {
+    return ctx.isOwner === false || (!!ctx.role && ctx.role !== "owner");
+}
+
+export function privateToolOwner(ctx: Audience & { origin?: string } = {}) {
+    if (ctx.origin === "net-remote" || nonPrivateScene(ctx) || conflictingOwner(ctx)) return false;
+    return ctx.role === "owner" || ctx.isOwner === true || ctx.trustedLocal === true;
+}
+
 export function isOwnerPrivate(audience?: Audience | null): boolean {
-    if (!audience || audience.isGroup !== false) return false;
+    if (!audience || audience.isGroup !== false || nonPrivateScene(audience) || conflictingOwner(audience)) return false;
     return audience.isOwner === true || audience.role === "owner" || audience.trustedLocal === true;
 }
 

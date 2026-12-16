@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ReplyMediaPanel from "./ReplyMediaPanel.vue";
 import { inject, ref, computed } from "vue";
 import { useAdapters, type AdapterConfigInput } from "../../composables/useAdapters";
 import { SETTINGS_CONTEXT, type SettingsContext } from "./settingsContext";
@@ -29,6 +30,8 @@ const formWsUrl = ref("");
 const formToken = ref("");
 const formAppId = ref("");
 const formSecret = ref("");
+const wakeup = ref(false);
+const verified = ref(false);
 const formError = ref("");
 
 const isOneBot = computed(() => formType.value === "onebot");
@@ -66,6 +69,7 @@ async function handleAdd() {
       name,
       enabled: true,
       config: {
+        verified: verified.value, wakeup: wakeup.value,
         appId: formAppId.value.trim(),
         clientSecret: formSecret.value.trim(),
       },
@@ -79,6 +83,8 @@ async function handleAdd() {
   formToken.value = "";
   formAppId.value = "";
   formSecret.value = "";
+  verified.value = false;
+  wakeup.value = false;
   showForm.value = false;
   emit("saved", "机器人适配器已添加");
 }
@@ -187,6 +193,15 @@ async function handleGroupList(ad: any, field: "groupAllowlist" | "groupBlocklis
               </div>
               <p v-if="ad.type === 'qqofficial'" class="sk-item__meta">AppID {{ ad.config?.appId || "（未填）" }}</p>
               <p v-else class="sk-item__meta sk-item__meta--mono">{{ ad.config?.wsUrl || "（没填地址）" }}</p>
+              <label v-if="ad.type === 'qqofficial'" class="sk-hint">
+                <input type="checkbox" :checked="ad.config?.verified === true" @change="update(ad.id, { config: { verified: ($event.target as HTMLInputElement).checked } })" />
+                已完成企业或个人实名认证，使用已认证频控额度
+              </label>
+              <label v-if="ad.type === 'qqofficial'" class="sk-hint">
+                <input type="checkbox" :checked="ad.config?.wakeup === true" @change="update(ad.id, { config: { wakeup: ($event.target as HTMLInputElement).checked } })" />
+                主人单聊互动后，优先通过 QQ 召回发送主动关心，其他时间保留桌面提醒
+              </label>
+              <ReplyMediaPanel v-if="!botReadonly" :adapter-id="ad.id" :protocol="ad.type" :owner="ad.ownerAccount" />
               <p v-if="ad.lastError" class="sk-hint sk-hint--warn">{{ ad.lastError }}</p>
 
               <div v-if="ad.type === 'onebot'" class="sk-editor">
@@ -269,6 +284,8 @@ async function handleGroupList(ad: any, field: "groupAllowlist" | "groupBlocklis
             </template>
             <template v-else>
               <div class="sk-field"><label class="sk-field__label" for="ad-appid">AppID</label><input id="ad-appid" v-model="formAppId" class="sk-input" type="text" placeholder="QQ 开放平台 AppID" /></div>
+              <label class="sk-hint"><input type="checkbox" v-model="wakeup" /> 主人单聊后优先通过 QQ 互动召回发送关心</label>
+              <label class="sk-hint"><input type="checkbox" v-model="verified" /> 已完成企业或个人实名认证，使用已认证频控额度</label>
               <div class="sk-field"><label class="sk-field__label" for="ad-secret">Client Secret</label><input id="ad-secret" v-model="formSecret" class="sk-input" type="password" placeholder="QQ 开放平台密钥" /></div>
             </template>
           </div>

@@ -16,7 +16,7 @@
 
 import { getService } from "../host";
 
-export type AudioFormat = "mp3" | "wav" | "opus";
+export type AudioFormat = "mp3" | "wav" | "opus" | "silk";
 
 /** 包内可选音色。音色是数据，不是代码 —— 换音色不该需要重新发版。 */
 export interface VoiceInfo {

@@ -1,3 +1,4 @@
+import { protocolCapabilities } from "./protocols";
 import { EventEmitter } from "events";
 import type { AdapterConfig, BotIncoming, BotNotice, BotOutgoing } from "./types";
 
@@ -23,6 +24,7 @@ export abstract class BotAdapter extends EventEmitter {
   get type(): AdapterConfig["type"] {
     return this.config.type;
   }
+  get delivery() { return protocolCapabilities(this.type, this.connected); }
   get isConnected(): boolean {
     return this.connected;
   }
@@ -35,7 +37,7 @@ export abstract class BotAdapter extends EventEmitter {
 
   abstract connect(): void;
   abstract disconnect(): void;
-  abstract sendMessage(target: BotIncoming, outgoing: BotOutgoing): Promise<void>;
+  abstract sendMessage(target: BotIncoming, outgoing: BotOutgoing): Promise<import("./delivery").Receipt>;
 
   // 永久释放实例：标记为 disposed 后再断开连接，防止 reconnect 继续触发。
   // disconnect() 本身只关闭当前连接，不设置 disposed，以便用户/配置变更后能重新连接。
