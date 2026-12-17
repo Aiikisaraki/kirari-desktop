@@ -37,6 +37,7 @@ import {
     listModelProfiles,
     onModelConfigChanged,
     readModelConfigFile,
+    setBasePersona,
     setThinking,
     startModelConfigWatch,
     updateModelProfile,
@@ -294,6 +295,18 @@ describe("model-config 自定义人格（persona.md 为真源）", () => {
         startModelConfigWatch();
         fs.writeFileSync(PERSONA_FILE, "外部改出的第三版", "utf-8");
         await vi.waitFor(() => expect(seen).toContain("外部改出的第三版"));
+    });
+
+    it("直接调用 setBasePersona 也删除老字段键，而不是留空串", () => {
+        seedConfig({ basePersona: "旧字段", model: "m" });
+        setBasePersona("直接保存的人格");
+        const cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf-8"));
+        expect("basePersona" in cfg).toBe(false);
+        expect(cfg.model).toBe("m");
+        expect(getBasePersona()).toBe("直接保存的人格");
+        setBasePersona("");
+        expect("basePersona" in JSON.parse(fs.readFileSync(CONFIG_FILE, "utf-8"))).toBe(false);
+        expect(getBasePersona()).toBe("");
     });
 
     it("恢复预设：清空 persona.md，老字段不会被回退链读回来", () => {

@@ -89,7 +89,9 @@ export function readModelConfigFile(): ModelConfigFile {
 function clearLegacyPersonaField(): void {
     const cfg = readModelConfigFile();
     if (cfg.basePersona === undefined) return;
-    writeConfig({ ...cfg, basePersona: "" });
+    const next = { ...cfg };
+    delete next.basePersona;
+    writeConfig(next);
 }
 
 // Only for consumers. Keep raw config writes separate so persona.md is never copied back into JSON.
