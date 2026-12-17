@@ -58,7 +58,22 @@ export interface AdapterManagerOpts {
 
 // 管理多个协议适配器实例：持久化配置、按 (adapter, 发送者) 解析 locationScope，
 // 把入站消息交给本进程的 AI 引擎，再按 session 把回复路由回对应适配器。
+type ChannelContact = import("../extensions/protocol").ChannelContact;
+export function respondToChannel(msg: ChannelContact) {
+  return activeManager?.respondToChannel(msg);
+}
+
 export class AdapterManager {
+  async respondToChannel({ adapterId, senderId, text }: ChannelContact) {
+    let speech: string | undefined;
+    const ok = await this.backend.send({
+      content: text, images: [], sessionId: "bot-" + adapterId + "-private:" + senderId,
+      locationScope: "user:" + senderId, respond: result => { speech = result.speech; },
+      scene: { chatType: "private", senderId, isOwner: false, role: "user", platform: adapterId },
+    });
+    return ok ? speech : undefined;
+  }
+
   private opts: AdapterManagerOpts;
   private backend: BotBackendClient;
   private instances = new Map<string, BotAdapter>();

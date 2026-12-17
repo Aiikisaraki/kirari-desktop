@@ -210,7 +210,7 @@ export async function getReply(options: GetReplyOptions): Promise<ReplyResult> {
     const capScope = capabilityScope || capabilities.scopeKey("local", "ui");
 
     if (!aiContext || aiContext.closed || !aiContext.openai) {
-        throw new Error("小灵的大脑还没准备好，去设置里检查一下连接吧");
+        throw new Error("模型尚未就绪，请在「设置 → 模型」里检查连接。");
     }
 
     const text = content.trim();

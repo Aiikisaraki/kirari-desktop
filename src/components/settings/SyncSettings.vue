@@ -92,7 +92,7 @@ const EXPIRY_OPTIONS = [
 const SYNC_ITEMS = [
     { key: "model", label: "大脑型号", hint: "比如 gpt-5.4-mini" },
     { key: "endpoint", label: "连接地址", hint: "大脑服务的地址" },
-    { key: "basePersona", label: "小灵的人格", hint: "说话风格与性格设定" },
+    { key: "basePersona", label: "基础人格", hint: "说话风格与性格设定" },
     { key: "searchEndpoint", label: "搜索地址", hint: "联网搜索用的服务地址" },
     { key: "searchProvider", label: "搜索来源", hint: "用哪个搜索服务" },
 ] as const;

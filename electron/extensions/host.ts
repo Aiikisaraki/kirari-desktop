@@ -1,4 +1,4 @@
-import { inspectResources } from "./protocol";
+import { checkBindings, hasChannel, ChannelBridge, EXTENSION_METHODS, inspectResources } from "./protocol";
 import { environment } from "../environment";
 import fs from "node:fs";
 import path from "node:path";
@@ -241,6 +241,12 @@ export class ExtensionHost {
         }
     }
 
+    async diagnose() {
+        const report = await this.inventory();
+        const services = await checkBindings(report.services, id => this.runtimes.get(id)?.healthProbe);
+        return { ...report, services };
+    }
+
     async inventory() {
         const found = await this.scan();
         const live = this.status();
@@ -288,7 +294,7 @@ export class ExtensionHost {
                     reasons.push("请检查授权和提供者配置");
                 }
             }
-            const state = !active ? "未启动" : active.error ? "异常" : active.idle ? "休眠" :
+            const state = !active ? "未启动" : active.error ? (this.runtimes.get(id)?.recovery.status || "异常") : active.idle ? "休眠" :
                 active.running ? "运行中" : "未运行";
             return { id, name, version: error ? undefined : version, keys, resources, state, reasons, active: !!active };
         });
@@ -303,6 +309,8 @@ export class ExtensionHost {
                 active.idle ? "idle" : active.running ? "running" : "stopped";
             const candidates = packs.filter(pack => pack.keys.includes(key) && (!selected || pack.id === selected));
             const reasons = new Set<string>();
+            const recovery = provider && this.runtimes.get(provider)?.recovery.status;
+            if (recovery) reasons.add(recovery);
             if (!choices) reasons.add("提供者配置不可读");
             if (selected && !candidates.length) reasons.add("未发现指定提供者的服务声明");
             if (provider && selected && provider !== selected) reasons.add("当前绑定与指定提供者不一致");
@@ -532,7 +540,17 @@ export class ExtensionHost {
                 if (c.type === "service" && this.services.has(c.id)) this.changes.update(c.id, failed);
             }
         };
-        const runtime = new ExtensionRuntime(item, { hello, onHealth });
+        let bridge: ChannelBridge | undefined;
+        const runtime = new ExtensionRuntime(item, { hello, onHealth, onEvent: evt => {
+            const client = runtime.channelClient();
+            const current = () => this.runtimes.get(id) === runtime && runtime.channelClient() === client && !client?.isClosed;
+            if (!client || !current() || evt.type !== "channel.message") return;
+            void bridge?.receive(evt.payload, async msg => {
+                const manager = await import("../adapter/adapter-manager");
+                return current() ? manager.respondToChannel(msg) : undefined;
+            }, async payload => current() ? client.request(EXTENSION_METHODS.channelReply, payload, 15000) : undefined)
+                .catch(() => console.warn("[ext] 协议端消息处理失败", id));
+        } });
         this.runtimes.set(id, runtime);
 
         try {
@@ -553,6 +571,19 @@ export class ExtensionHost {
             if (announce) onHealth(false);
             for (const cap of caps) {
                 this.opts.onCapabilities?.(id, cap, (name, args) => runtime.callCapability(name, args));
+            }
+            runtime.recovery.enable(async () => {
+                const report = await this.inventory();
+                const found = (await this.scan()).filter(pack => !pack.error && pack.manifest.id === id);
+                if (this.runtimes.get(id) !== runtime || this.disposed || found.length !== 1 ||
+                    found[0].dir !== item.dir || JSON.stringify(found[0].manifest) !== JSON.stringify(item.manifest) ||
+                    !report.packs.some(pack => pack.id === id && !pack.reasons.length) ||
+                    missingPermissions(item.manifest, this.opts.rootDir).length) throw new Error("恢复条件已变化");
+                await runtime.ensureStarted(true);
+            });
+            if (hasChannel(item.manifest)) {
+                bridge = new ChannelBridge(item.manifest);
+                runtime.channelClient()?.notify(EXTENSION_METHODS.channelReady, {});
             }
         } catch (error) {
             if (this.runtimes.get(id) === runtime) await this.stopPack(id);

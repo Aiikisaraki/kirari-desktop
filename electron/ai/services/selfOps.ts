@@ -417,13 +417,13 @@ export async function readForTool(topic: unknown, ctx: SelfCtx = {}) {
     if (String(topic).toLowerCase() === "environment") return localEnvironment.describe();
     const host = getExtensionHost();
     if (!host) return "扩展宿主尚未就绪，无法确认当前能力。";
-    const { packs, services } = await host.inventory();
+    const { packs, services } = await host.diagnose();
     const previous = previousExtensions.get(host);
     const current = new Map<string, string>();
     const lines = ["本机扩展实时检查。声明不等于可直接调用的工具，运行状态不保证外部服务可用。"];
     const labels: Record<string, string> = { unbound: "未绑定", unknown: "状态未知", error: "进程异常", idle: "休眠（调用时唤醒）", running: "运行中", stopped: "进程未运行" };
     for (const service of services) {
-        lines.push(service.key + " " + labels[service.state] +
+        lines.push(service.key + " " + labels[service.state] + " 自检 " + service.health +
             (service.provider ? " 当前提供者 " + JSON.stringify(service.provider) : "") +
             (service.selected ? " 指定提供者 " + JSON.stringify(service.selected) : "") +
             (service.reasons.length ? " 检查结果 " + JSON.stringify(service.reasons) : ""));
@@ -550,6 +550,7 @@ export function read(topic: unknown, ctx: SelfCtx = {}): string {
                 const host = getExtensionHost();
                 if (host) {
                     const packs = host.status();
+                    checks.push("各服务的实时自检结果请查 extensions。");
                     checks.push("扩展宿主记录 " + packs.length + " 个包", ...host.startupIssues.map((issue) => "历史启动记录（当前状态请查 extensions）：" + issue));
                     for (const pack of packs) {
                         const state = pack.error ? "运行异常，请检查宿主日志" : pack.running ? "运行中" : pack.idle ? "空闲休眠，调用时唤醒" : "当前未运行";

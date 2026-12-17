@@ -7,7 +7,7 @@ const resourceLabels: Record<string, string> = {
 };
 type Resource = { key: string; kind: string; title: string; requires: string[]; reason: string };
 type Pack = { resources?: Resource[]; active: boolean; id: string; name: string; version?: string; keys: string[]; state: string; reasons: string[] };
-type ServiceBinding = { key: string; selected: string | null; provider: string | null; state: string; reasons: string[] };
+type ServiceBinding = { health?: string; key: string; selected: string | null; provider: string | null; state: string; reasons: string[] };
 const serviceStates: Record<string, string> = {
     unbound: "未绑定", unknown: "状态未知", error: "进程异常",
     idle: "休眠，调用时唤醒", running: "运行中", stopped: "进程未运行",
@@ -17,7 +17,7 @@ type Inventory = { services?: ServiceBinding[]; packs: Pack[]; issues: string[] 
 type Permission = { id: string; permission: string; granted: boolean; requested: boolean };
 const labels: Record<string, string> = {
     network: "联网", "filesystem:models": "模型文件", "filesystem:data": "数据文件",
-    microphone: "麦克风", camera: "摄像头",
+    microphone: "麦克风", camera: "摄像头", "channel:message": "接收联系人私聊并调用模型回复",
 };
 type Choice = { key: string; candidates: string[]; selected: string };
 type Result = { rows: Choice[]; issues: string[] };
@@ -229,6 +229,7 @@ onMounted(reload);
                         <strong>{{ service.key }}</strong>
                         <div>当前提供者 · {{ service.provider || "无" }}</div>
                         <div v-if="service.selected && service.selected !== service.provider">指定提供者 · {{ service.selected }}</div>
+                        <div v-if="service.health">自检 · {{ service.health }}</div>
                         <div v-for="reason in service.reasons" :key="reason">{{ reason }}</div>
                     </div>
                     <span class="state">{{ serviceStates[service.state] || "状态未知" }}</span>
@@ -271,7 +272,7 @@ onMounted(reload);
         </div>
         <div class="sk-card__body">
             <h3>导入的资源 · {{ library.rows.length }}</h3>
-            <p>仅启用可信技能、MCP 配置、人格模板与记忆素材。MCP 启用后会运行本地命令或连接远程服务；记忆素材按类别注入，真实共同记忆仅主人私聊可用。其他类型仅保存副本。编辑或更新后需重新启用。</p>
+            <p>请仅启用可信资源。MCP 启用后会运行本地命令或连接远程服务；记忆素材按类别注入，真实共同记忆仅主人私聊可用。事件按 signal、行为按本地小时 hours 匹配，style 可选 listen、comfort、brief、share，仅调整关心表达。编辑或更新后需重新启用。</p>
             <p v-if="resourceError" role="alert">{{ resourceError }}</p>
             <div v-for="r in library.rows" :key="r.id" class="resource-copy">
                 <strong>{{ resourceLabels[r.kind] }} · {{ r.title }}</strong>
@@ -289,7 +290,7 @@ onMounted(reload);
                         <button type="button" class="sk-btn" @click="editing = ''; draft = ''">取消</button>
                     </template>
                     <template v-else>
-                        <button v-if="['skill','persona','mcp','memory'].includes(r.kind)" type="button" class="sk-btn" @click="manage(r.enabled ? 'disable' : 'enable', r.id)">{{ r.enabled ? "停用" : "启用" }}</button>
+                        <button type="button" class="sk-btn" @click="manage(r.enabled ? 'disable' : 'enable', r.id)">{{ r.enabled ? "停用" : "启用" }}</button>
                         <button type="button" class="sk-btn" @click="manage('view', r.id)">查看与编辑</button>
                         <button type="button" class="sk-btn" @click="manage('copy', r.id)">复制</button>
                         <button v-if="r.sourceVersion" type="button" class="sk-btn" @click="manage(r.modified ? 'fresh' : 'update', r.id)">{{ r.modified ? "另存来源新版" : "更新并停用" }}</button>

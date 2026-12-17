@@ -52,12 +52,12 @@ import { ensureLocalSessionId } from "./ai/local-session";
 import { migrateLegacyChatJson } from "./ai/migrate/legacy-chat";
 import { migrateLegacyChatDb } from "./ai/migrate/legacy-db";
 import * as frontendTools from "./frontend-tools";
-import { readModelConfigFile, writeModelConfigFile, onModelConfigChanged, startModelConfigWatch, listModelProfiles, addModelProfile, updateModelProfile, deleteModelProfile, activateModelProfile, migrateModelsOutOfConfig, getThinking, setThinking } from "./model-config";
+import { effectiveModelConfig, readModelConfigFile, writeModelConfigFile, onModelConfigChanged, startModelConfigWatch, listModelProfiles, addModelProfile, updateModelProfile, deleteModelProfile, activateModelProfile, migrateModelsOutOfConfig, getThinking, setThinking } from "./model-config";
 import { initAppLogger, getLogPath, isDebugMode } from "./app-logger";
 // 数据根（~/.kirari）：解析、布局、一次性迁移。与核心版 src/kirariHome.js 同一份规范。
 import { resolveHome, homePaths, homePath, setHomeRoot, migrateLegacyHome } from "./kirari-home";
 import * as standardMcp from "./mcp/standardMcp";
-import { importedMcpServers } from "./extensions/resourceLibrary";
+import { importedMcpServers, resourceHints } from "./extensions/resourceLibrary";
 import { LocalKnowledge } from "../src/knowledge/localKnowledge";
 
 // ───────────── 数据根（~/.kirari）：必须在任何模块读 userData 之前执行 ─────────────
@@ -469,8 +469,7 @@ export function initFrontendTools(): void {
   frontendTools.setMcpServers(mcpServers);
   frontendTools.setSkills(skills);
   // 启动时载入用户自定义基础人格（如有），确保 WS 连接建立后即可推送，无需先打开设置页。
-  const initialCfg = readModelConfigFile();
-  frontendTools.setBasePersona(initialCfg.basePersona || "");
+  const initialCfg = effectiveModelConfig();
   console.log(
     `[frontend-tools] 已加载 MCP server ${mcpServers.length} 个（含导入 ${mcpServers.length - nativeMcp.length} 个）、skill ${skills.filter((s) => s.enabled).length} 个（启用）、基础人格${initialCfg.basePersona ? "（自定义）" : "（预设）"}`,
   );
@@ -648,6 +647,7 @@ ipcMain.handle("care:persona-suggestion", (event, persona: string) => {
 ipcMain.handle("care:settings", (event, input) => {
   if (event.sender !== settingsWindow?.webContents) throw new Error("仅设置窗口可管理关心偏好");
   const care = new Care(KIRARI_HOME_PATHS.home);
+  if (input?.editThread) return care.editThread(input.editThread);
   if (input?.forgetThread) return care.forgetThread(input.forgetThread, input.at);
   if (input?.routineSummary) return care.routineSettings(input.reset);
   if (input?.behavior !== undefined) return care.saveBehavior(input.behavior);
@@ -677,7 +677,7 @@ ipcMain.handle("ext:inventory", async event => {
   if (event.sender !== settingsWindow?.webContents) throw new Error("仅设置窗口可查看扩展详情");
   const host = getExtensionHost();
   if (!host) throw new Error("扩展宿主尚未就绪");
-  return host.inventory();
+  return host.diagnose();
 });
 
 ipcMain.handle("ext:permissions", async (event, id?: string, permission?: string, allow?: boolean) => {
@@ -2005,9 +2005,9 @@ ipcMain.handle("avatar:import-folder", async () => {
 });
 // ---- 模型配置（config.json）：用户级可编辑配置文件 ----
 // 所有设置读写都在本机完成，凭证由用户自持。
-ipcMain.handle("config:get", () => readModelConfigFile());
+ipcMain.handle("config:get", () => effectiveModelConfig());
 ipcMain.handle("config:set", (_event, patch: Record<string, unknown>) => {
-  const next = writeModelConfigFile({
+  writeModelConfigFile({
     endpoint: typeof patch.endpoint === "string" ? patch.endpoint : undefined,
     model: typeof patch.model === "string" ? patch.model : undefined,
     key: typeof patch.key === "string" ? patch.key : undefined,
@@ -2016,15 +2016,11 @@ ipcMain.handle("config:set", (_event, patch: Record<string, unknown>) => {
     searchProvider: typeof patch.searchProvider === "string" ? patch.searchProvider : undefined,
     basePersona: typeof patch.basePersona === "string" ? patch.basePersona : undefined,
   });
-  // 写文件会触发 fs.watch → 广播；这里再显式执行一次，确保本进程内保存也能即时生效。
-  handleModelConfigChanged(next);
-  return next;
+  return effectiveModelConfig();
 });
 
 // config.json 被外部编辑器修改（或本进程写入）后：刷新引擎并广播给所有窗口。
 function handleModelConfigChanged(cfg: ReturnType<typeof readModelConfigFile>) {
-  // 基础人格随配置变更即时生效（无需重启）。
-  frontendTools.setBasePersona(cfg.basePersona || "");
   // 重新装载前端能力并刷新「大脑就绪」状态（引擎按配置指纹自动重建上下文）。
   reRegisterFrontendTools();
   for (const win of [petWindow, chatWindow, settingsWindow]) {
@@ -2041,7 +2037,7 @@ ipcMain.handle("config:get-thinking", () => getThinking());
 ipcMain.handle("config:set-thinking", (_event, mode: unknown) => {
   const saved = setThinking(typeof mode === "string" ? mode : "off");
   // 与 config:set 同样的显式通知：本进程内的保存要立刻让设置窗口与引擎看到。
-  handleModelConfigChanged(readModelConfigFile());
+  handleModelConfigChanged(effectiveModelConfig());
   return saved;
 });
 
@@ -2811,7 +2807,7 @@ app.whenReady().then(async () => {
           if (!state.afterChat || !valid()) return;
           const memory = await import("./ai/services/memory");
           await care.review(await getSessionMessages(session, 16), input => analyzeCareTurn(analysisModel(state.analysisModel) || ctx, input),
-            memory.isSensitive, valid);
+            memory.isSensitive, valid, session);
         } catch {
           console.warn("[care] 对话后分析未完成");
         }
@@ -2828,7 +2824,7 @@ app.whenReady().then(async () => {
   // 写盘会同步触发配置监听，禁止将中心下发内容再次上报。
   let applyingRemote = false;
   const applyRemote = (patch: Partial<Record<typeof SYNC_FIELDS[number], string>>) => {
-    const current = readModelConfigFile();
+    const current = effectiveModelConfig();
     const changed: Record<string, string> = {};
     for (const key of SYNC_FIELDS) {
       const value = patch[key];
@@ -2874,7 +2870,7 @@ app.whenReady().then(async () => {
       const svc = chatSessionService;
       if (svc) svc.applyRelayResult(frame);
     },
-    readSyncConfig: () => readModelConfigFile(),
+    readSyncConfig: () => effectiveModelConfig(),
     onConfigChanged: (patch) => {
       // 白名单内的配置改动落到本机：写盘 → 自动触发 onModelConfigChanged → 界面同步
       try {
@@ -3381,12 +3377,13 @@ app.whenReady().then(async () => {
       const inferred = !state.allowImplicit ? "" : await decision.infer(
           evidence => judgeFollowUp(analysis, evidence),
           (await import("./ai/services/memory")).isSensitive,
+          async id => isOwnerLocal && isOwnerLocalSession(id) ? getSessionMessages(id, 500) : [],
       );
       const relationOwner = getOwnerKey();
       const companion = !inferred && !decision.prompt && state.allowImplicit && isOwnerLocal && relationOwner
           ? (await import("./relationship")).companionTopic((await import("./ai/db/storage")).getDb(), history) : undefined;
       const extensionHint = !companion && !inferred && state.allowEventHint && !decision.prompt && isOwnerLocal
-          ? environment.hint(recentTurns, Date.now(), hintContext) : undefined;
+          ? environment.hint(recentTurns, Date.now(), hintContext, resourceHints(KIRARI_HOME_PATHS.home)) : undefined;
       const parentSessionId = isOwnerLocal ? sessionId : undefined;
       const contextSessionId = parentSessionId || `presence:${LOCAL_UID}`;
       const conversationContext = createProactiveConversationContext({

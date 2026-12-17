@@ -8,6 +8,7 @@
 
 import * as path from "path";
 import { spawn, type ChildProcessWithoutNullStreams } from "child_process";
+import { monitorExtension, capabilitySignature, ExtensionRecovery, hasChannel, serviceProbe } from "./protocol";
 import { validateHello, validateCapabilityList, EXTENSION_METHODS, type Contribution, type ExtensionManifest, type HostHello } from "./types";
 import { JsonRpcClient } from "./jsonrpc";
 import type { DiscoveredExtension } from "./manifest";
@@ -42,6 +43,11 @@ export class ExtensionRuntime {
     private readonly discovered: DiscoveredExtension;
     private readonly opts: RuntimeOptions;
     private client: JsonRpcClient | null = null;
+    readonly recovery = new ExtensionRecovery();
+    private registeredTools?: string;
+    private endMonitor?: () => void;
+    private probe?: ReturnType<typeof serviceProbe>;
+    get healthProbe() { return this.isRunning && !this.starting && !this.disposed ? this.probe : undefined; }
     private starting: Promise<void> | null = null;
     private idleTimer: NodeJS.Timeout | null = null;
     private disposed = false;
@@ -75,11 +81,19 @@ export class ExtensionRuntime {
     }
 
     /** 拉起进程并握手（并发调用只会拉一次）。 */
-    async ensureStarted(): Promise<void> {
+    async ensureStarted(recovering = false): Promise<void> {
         if (this.disposed) throw new Error("扩展包已卸载");
+        if (!recovering && this.recovery.status) throw new Error(this.recovery.status);
         if (this.starting) return this.starting;
         if (this.isRunning) return;
-        this.starting = this.start().finally(() => {
+        this.starting = this.start().catch(error => {
+            if (!this.disposed) {
+                this.lastError = "startup failed";
+                this.recovery.failed();
+                this.opts.onHealth?.(true);
+            }
+            throw error;
+        }).finally(() => {
             this.starting = null;
         });
         return this.starting;
@@ -115,7 +129,7 @@ export class ExtensionRuntime {
         const client = new JsonRpcClient(child, m.engine.requestTimeoutMs ?? 15000);
         client.onEvent((type, payload) => {
             try {
-                this.opts.onEvent?.({ type, payload });
+                if (this.client === client && !this.disposed) this.opts.onEvent?.({ type, payload });
             } catch (e) {
                 console.warn("[ext] 事件回调异常：" + (e as Error).message);
             }
@@ -123,7 +137,10 @@ export class ExtensionRuntime {
         this.client = client;
         child.once("exit", () => {
             if (this.client === client && !this.disposed) {
+                if (this.idleTimer) clearTimeout(this.idleTimer);
+                this.endMonitor?.();
                 this.lastError = "unexpected exit";
+                this.recovery.failed();
                 this.opts.onHealth?.(true);
             }
         });
@@ -135,17 +152,32 @@ export class ExtensionRuntime {
                 this.opts.startTimeoutMs ?? DEFAULT_START_TIMEOUT,
             );
             validateHello(m, reply);
+            if (this.registeredTools !== undefined) {
+                const result = await client.request(EXTENSION_METHODS.capabilityList, null, 10000);
+                if (capabilitySignature(validateCapabilityList(m, result)) !== this.registeredTools)
+                    throw new Error("扩展工具接口已变化，请手动重启");
+            }
+            this.endMonitor?.();
+            this.endMonitor = monitorExtension(reply, () => client.busy,
+                () => client.request(EXTENSION_METHODS.ping, null, 5000),
+                () => { if (this.client === client && !this.disposed) child.kill("SIGKILL"); });
+            this.probe = serviceProbe(reply, (method, params, timeout) => client.request(method, params, timeout));
         } catch (err) {
             this.lastError = err instanceof Error ? err.message : String(err);
             client.dispose();
             this.client = null;
             throw new Error("扩展包启动失败（" + m.id + "）：" + this.lastError);
         }
+        if (this.disposed || this.client !== client || client.isClosed) throw new Error("扩展握手已取消");
+        if (hasChannel(m) && this.lastError) client.notify(EXTENSION_METHODS.channelReady, {});
+        this.recovery.started();
         this.idle = false;
         if (this.lastError) this.opts.onHealth?.(false);
         this.lastError = "";
         this.touch();
     }
+
+    channelClient() { return this.starting ? null : this.client; }
 
     /**
      * 调用某个服务的方法。
@@ -184,7 +216,9 @@ export class ExtensionRuntime {
         const res = await client.request<{ capabilities?: RemoteCapability[] }>(
             EXTENSION_METHODS.capabilityList,
         );
-        return validateCapabilityList(this.manifest, res);
+        const tools = validateCapabilityList(this.manifest, res);
+        this.registeredTools = capabilitySignature(tools);
+        return tools;
     }
 
     /** 设置更新：只通知当前已启动的进程；休眠/未启动时下次握手会带上最新值。 */
@@ -201,6 +235,8 @@ export class ExtensionRuntime {
     /** 优雅退出：先请它自己收尾，再杀进程。 */
     async dispose(): Promise<void> {
         this.disposed = true;
+        this.recovery.cancel();
+        this.endMonitor?.();
         if (this.idleTimer) {
             clearTimeout(this.idleTimer);
             this.idleTimer = null;
@@ -226,10 +262,13 @@ export class ExtensionRuntime {
     /** 空闲回收：长时间不用就收掉进程，下次调用自动拉起。 */
     private touch(): void {
         if (this.idleTimer) clearTimeout(this.idleTimer);
+        if (hasChannel(this.manifest)) return;
         const idle = this.manifest.engine.idleTimeoutMs ?? DEFAULT_IDLE_MS;
         this.idleTimer = setTimeout(() => {
             if (!this.isRunning) return;
             console.log("[ext] 空闲回收：" + this.packId);
+            this.endMonitor?.();
+            this.recovery.sleep();
             this.idle = true;
             this.client?.dispose();
             this.client = null;

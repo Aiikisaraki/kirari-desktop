@@ -9,14 +9,16 @@ const desktop = path.resolve(__dirname, '..');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kirari-hosts-'));
 
 function loadDesktop() {
-  for (const name of ['host', 'jsonrpc', 'manifest', 'runtime', 'services', 'types']) {
-    const src = fs.readFileSync(path.join(desktop, 'electron/extensions', name + '.ts'), 'utf8');
+  const modules = ['host', 'jsonrpc', 'manifest', 'runtime', 'services', 'types', 'protocol', 'settingsSchema'];
+  for (const name of [...modules.map(n => 'extensions/' + n), 'environment', 'ownerState', 'ai/presence/presencePolicy']) {
+    fs.mkdirSync(path.dirname(path.join(tmp,name)), {recursive:true});
+    const src = fs.readFileSync(path.join(desktop, 'electron', name + '.ts'), 'utf8');
     const {outputText} = ts.transpileModule(src, {compilerOptions: {
       module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true,
     }});
     fs.writeFileSync(path.join(tmp, name + '.js'), outputText);
   }
-  return require(path.join(tmp, 'host.js')).ExtensionHost;
+  return require(path.join(tmp, 'extensions/host.js')).ExtensionHost;
 }
 
 function stage(name, files) {
@@ -53,13 +55,18 @@ async function main() {
   fs.mkdirSync(rootDir);
   const failures = [];
   for (const mode of ['none', 'voice', 'both', 'bili']) {
-    if (mode === 'voice') stage('voice', ['node_modules', 'voices/aishell3', 'voices.catalog.json']);
+    if (mode === 'voice') stage('voice', ['lib', 'node_modules', 'voices/aishell3', 'voices.catalog.json']);
     if (mode === 'both') stage('bili', ['lib', 'commands']);
     if (mode === 'bili') fs.renameSync(path.join(rootDir, 'voice'), path.join(tmp, 'voice'));
     for (const [name, Host] of Object.entries(hosts)) {
       const host = new Host({rootDir, hostVersion:'smoke', userDataDir:tmp});
       const get = id => name === 'core' ? host.getService(id) : host.services.get(id);
       try {
+        for (const entry of fs.readdirSync(rootDir, {withFileTypes:true})) {
+          if (!entry.isDirectory()) continue;
+          const manifest = JSON.parse(fs.readFileSync(path.join(rootDir,entry.name,'manifest.json')));
+          for (const permission of manifest.permissions || []) await host.setPermission(manifest.id,permission,true);
+        }
         await host.startAll();
         const tts = get('speech.tts'), bili = get('bili.explore');
         assert.equal(!!tts, ['voice','both'].includes(mode), 'speech.tts');

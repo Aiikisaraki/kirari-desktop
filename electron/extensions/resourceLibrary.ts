@@ -342,11 +342,11 @@ export function manageResources(root: string, packs: Pack[], input: Input) {
                     break;
                 }
                 case "enable":
-                    if (!["skill", "persona", "mcp", "memory"].includes(row.kind)) throw new Error("此类资源仅支持保存副本");
                     if (row.kind === "mcp" && allowRun !== true)
                         throw new Error("启用 MCP 需要主人确认运行本地命令或连接远程服务");
                     validate(row.kind, row.text);
                     row.enabled = true;
+                    if (row.kind === "event" || row.kind === "behavior") activeRules(rows);
                     break;
                 case "disable": row.enabled = false; break;
                 case "remove": rows.splice(rows.indexOf(row), 1); break;
@@ -375,4 +375,53 @@ export function manageResources(root: string, packs: Pack[], input: Input) {
     } finally {
         if (handle !== undefined) { fs.closeSync(handle); fs.unlinkSync(lock); }
     }
+}
+
+const styles = new Map([
+    ["listen", "多倾听，给主人留出表达空间"],
+    ["comfort", "温和回应，不急于给建议"],
+    ["brief", "尽量简短，不追问"],
+    ["share", "可以分享与当前话题相关的小趣事"],
+]);
+
+function activeRules(rows: Copy[]) {
+    const slots = new Map<string, { row: Copy; guidance: string }>();
+    for (const row of rows) {
+        if (!row.enabled || (row.kind !== "event" && row.kind !== "behavior")) continue;
+        const event = row.kind === "event";
+        const invalid = new Error(event ? "事件需指定有效 signal 和 style" : "行为需指定 hours（0 到 23 的整数数组）和 style");
+        let rule;
+        try { rule = JSON.parse(row.text); } catch { throw invalid; }
+        const guidance = styles.get(rule?.style);
+        if (!guidance || Object.keys(rule).length !== 2) throw invalid;
+        const { signal, hours } = rule;
+        if (event) {
+            if (typeof signal !== "string" || !/^(?:(?:leaf|host|speech\.tts|speech\.stt|bili\.explore):(?:up|down)|social\.(?:request|friend|poke|recall|group))$/.test(signal)) throw invalid;
+        } else if (!Array.isArray(hours) || !hours.length || hours.length > 24 ||
+            hours.some(h => !Number.isInteger(h) || h < 0 || h > 23)) throw invalid;
+        for (const key of event ? [signal] : hours.map((h: number) => "hour:" + h)) {
+            const existing = slots.get(key);
+            if (existing) throw new Error(key + " 与已启用规则冲突：" + existing.row.title);
+            slots.set(key, { row, guidance });
+        }
+    }
+    return slots;
+}
+
+export function resourceHints(home: string, clock = Date.now) {
+    function match(signal: string | undefined, now: number) {
+        try { return activeRules(read(home)).get(signal ?? "hour:" + new Date(now).getHours()); }
+        catch { return undefined; }
+    }
+    return (signal: string | undefined, now: number) => {
+        const hit = match(signal, now);
+        if (!hit) return;
+        return {
+            prompt: "\n主人启用的表达偏好：" + hit.guidance + "。尊重当前意愿，仍可选择 SKIP。",
+            consume: () => {
+                const current = match(signal, clock());
+                return current?.row.id === hit.row.id && current?.row.text === hit.row.text;
+            },
+        };
+    };
 }

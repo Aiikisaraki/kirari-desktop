@@ -13,7 +13,7 @@
 //  - 外部编辑把 models 写坏 → 懒自愈不崩
 import fs from "fs";
 import path from "path";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 // ⚠️ 临时目录放在项目内（.tmp-test/）：部分沙箱环境会杀掉写系统临时目录的进程。
 // vi.hoisted 早于 import 初始化执行，这里只能用纯字符串拼路径（不用 path.join）。
@@ -31,11 +31,16 @@ import {
     addModelProfile,
     activateModelProfile,
     deleteModelProfile,
+    effectiveModelConfig,
+    getBasePersona,
     getThinking,
     listModelProfiles,
+    onModelConfigChanged,
     readModelConfigFile,
     setThinking,
+    startModelConfigWatch,
     updateModelProfile,
+    writeModelConfigFile,
 } from "./model-config";
 import { readModels } from "./models/modelsFile";
 
@@ -238,5 +243,65 @@ describe("model-config 多模型", () => {
         expect(readModels().length).toBe(1);
         expect(cfg.activeModelId).toBe(1);
         expect(cfg.endpoint).toBe("https://a/v1");
+    });
+});
+
+// ───────────── 自定义人格：persona.md 是唯一真源 ─────────────
+// RC 体验验收抓到的缺陷：设置页把人格写进 persona.md，而 chat / 主动搭话 / 组网同步
+// 仍从 config.json 的老字段取值，于是「保存成功、请求里却没有自定义人格」。
+// 这里钉死：所有消费者读到的都是 persona.md 的当前内容（含外部编辑器的改动）。
+describe("model-config 自定义人格（persona.md 为真源）", () => {
+    const PERSONA_FILE = path.join(tmpDir, "persona.md");
+    let previousHome: string | undefined;
+
+    beforeAll(() => {
+        // persona.md 的路径走 resolveHome()，不经过 electron mock —— 必须显式指到临时目录，
+        // 否则用例会写进用户真实的 ~/.kirari。
+        previousHome = process.env.KIRARI_HOME;
+        process.env.KIRARI_HOME = tmpDir;
+    });
+
+    afterAll(() => {
+        if (previousHome === undefined) delete process.env.KIRARI_HOME;
+        else process.env.KIRARI_HOME = previousHome;
+    });
+
+    beforeEach(() => {
+        if (fs.existsSync(PERSONA_FILE)) fs.unlinkSync(PERSONA_FILE);
+    });
+
+    it("设置页保存人格：写入 persona.md，config.json 不再保留老字段", () => {
+        writeModelConfigFile({ basePersona: "你说话很简短，习惯叫我棉花糖。" });
+        expect(fs.readFileSync(PERSONA_FILE, "utf-8")).toContain("棉花糖");
+        expect(readModelConfigFile().basePersona).toBeUndefined();
+        // 设置窗口 / 组网同步读到的「有效配置」带的是 persona.md 的内容
+        expect(effectiveModelConfig().basePersona).toContain("棉花糖");
+        expect(getBasePersona()).toContain("棉花糖");
+    });
+
+    it("chat / 主动搭话 / 协议端读取的 collectBasePersona 跟随 persona.md，包括外部编辑后的内容", async () => {
+        const { collectBasePersona } = await import("./frontend-tools");
+        writeModelConfigFile({ basePersona: "第一版人格" });
+        expect(collectBasePersona()).toBe("第一版人格");
+        fs.writeFileSync(PERSONA_FILE, "外部编辑器改出的第二版", "utf-8");
+        expect(collectBasePersona()).toBe("外部编辑器改出的第二版");
+        expect(effectiveModelConfig().basePersona).toBe("外部编辑器改出的第二版");
+    });
+
+    it("外部修改 persona.md 会触发配置变更通知，回调拿到新人格（无需重启）", async () => {
+        const seen: string[] = [];
+        onModelConfigChanged((cfg) => seen.push(String(cfg.basePersona)));
+        startModelConfigWatch();
+        fs.writeFileSync(PERSONA_FILE, "外部改出的第三版", "utf-8");
+        await vi.waitFor(() => expect(seen).toContain("外部改出的第三版"));
+    });
+
+    it("恢复预设：清空 persona.md，老字段不会被回退链读回来", () => {
+        seedConfig({ basePersona: "老字段残留" });
+        writeModelConfigFile({ basePersona: "" });
+        expect(fs.existsSync(PERSONA_FILE)).toBe(false);
+        expect(readModelConfigFile().basePersona).toBeUndefined();
+        expect(effectiveModelConfig().basePersona).toBe("");
+        expect(getBasePersona()).toBe("");
     });
 });

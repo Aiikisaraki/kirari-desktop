@@ -108,18 +108,23 @@ const options = {
     sparse: "低频模式（两次主动联系至少间隔 12 小时）",
 };
 const stageNames: Record<string, string> = { started: "开始", progress: "推进中", blocked: "遇到困难", paused: "暂停", done: "完成", dropped: "放弃" };
-type Thread = { topic: string; at: number; asked: number; history: { stage: string; at: number; anchorAt?: number }[] };
+type Thread = { aliases?: string[]; stage: string; topic: string; at: number; asked: number; history: { stage: string; at: number; corrected?: boolean; anchorAt?: number }[] };
 type Preferences = Record<keyof typeof options, boolean> & { threads: Thread[]; reactions: number; analysisModel: number; items: { topic: string; at: number; due: number; until: number }[]; response: string; gap: number; reason: string; checked: number };
 const form = ref<Preferences>();
-async function forgetThread(entry: Thread) {
+const mergeInto = ref<Record<string, string>>({});
+async function editThread(entry: Thread, action: "forget" | "merge" | "stage", stage?: string) {
     if (!form.value) return;
+    const target = form.value.threads.find(t => t.topic === mergeInto.value[entry.topic]);
+    if (action === "merge" && (!target || !window.confirm("合并后保留「" + target.topic + "」的当前状态，并清除两个话题的待跟进事项。确认合并？"))) return;
     busy.value = true;
     try {
-        const data = { forgetThread: entry.topic, at: entry.at };
+        const data = { editThread: { topic: entry.topic, at: entry.at, stage, forget: action === "forget",
+            merge: action === "merge" ? target?.topic : undefined, mergeAt: action === "merge" ? target?.at : undefined } };
         const next: Preferences = await (window as unknown as { careApi: { settings(input: unknown): Promise<Preferences> } }).careApi.settings(data);
         form.value.threads = next.threads;
         form.value.items = next.items;
-        status.value = "已清除话题和对应的待跟进事项";
+        mergeInto.value = {};
+        status.value = action === "forget" ? "已忘记话题" : "已更新话题，旧的待跟进事项已清除";
     } catch {
         status.value = "话题已变化，请重新打开设置";
     } finally {
@@ -223,12 +228,27 @@ onMounted(async () => {
                 <summary>近期关注的话题 · {{ form.threads?.length || 0 }}</summary>
                 <p>开启对话后分析后记录话题和进展，最多保留 60 天。开启隐含事项跟进后，可在跨日提及后主动关心。</p>
                 <article v-for="entry in form.threads" :key="entry.topic">
-                    <strong>{{ entry.topic }}</strong>
+                    <strong>{{ entry.topic }} · {{ stageNames[entry.stage] }}</strong>
+                    <p v-if="entry.aliases?.length">也称 {{ entry.aliases.join("、") }}</p>
+                    <p v-if="Date.now() - entry.at >= 14 * 86400000">已超过两周，暂停主动跟进</p>
                     <p v-for="event in entry.history" :key="event.at">{{ new Date(event.at).toLocaleString() }} · {{ stageNames[event.stage] }}
+                        <span v-if="event.corrected">（主人修正）</span>
                         <span v-if="event.anchorAt">（根据 {{ new Date(event.anchorAt).toLocaleString() }} 的话题推测）</span>
                     </p>
                     <p v-if="entry.asked">最近关心于 {{ new Date(entry.asked).toLocaleString() }}</p>
-                    <button type="button" :disabled="busy" @click="forgetThread(entry)">忘记此话题</button>
+                    <label>修正进展
+                        <select :value="entry.stage" :disabled="busy" @change="editThread(entry, 'stage', ($event.target as HTMLSelectElement).value)">
+                            <option v-for="(name, key) in stageNames" :key="key" :value="key">{{ name }}</option>
+                        </select>
+                    </label>
+                    <template v-if="form.threads.length > 1">
+                        <select v-model="mergeInto[entry.topic]" aria-label="合并目标" :disabled="busy">
+                            <option :value="undefined">选择保留的话题</option>
+                            <option v-for="other in form.threads.filter(t => t.topic !== entry.topic)" :key="other.topic" :value="other.topic">{{ other.topic }}</option>
+                        </select>
+                        <button type="button" :disabled="busy || !mergeInto[entry.topic]" @click="editThread(entry, 'merge')">合并</button>
+                    </template>
+                    <button type="button" :disabled="busy" @click="editThread(entry, 'forget')">忘记此话题</button>
                 </article>
             </details>
             <details v-if="form.routines">

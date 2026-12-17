@@ -285,3 +285,51 @@ it("指代只更新有主人原话依据的唯一话题", async () => {
         rmSync(root, { recursive: true, force: true });
     }
 });
+
+it("跨会话核对别名的两天证据，保留主人修正，过期后清除", async () => {
+    const root = mkdtempSync(join(tmpdir(), "thread-merge-"));
+    const clock = vi.spyOn(Date, "now");
+    try {
+        const start = new Date(2026, 11, 14, 10).getTime();
+        const day = 86400000;
+        clock.mockReturnValue(start);
+        const care = new Care(root);
+        care.save({ ...care.read(), relationships: true, afterChat: true, implicit: true });
+        const logs = new Map<string, ReturnType<typeof user>[]>();
+        async function add(session: string, topic: string, text: string, offset: number) {
+            clock.mockReturnValue(start + offset);
+            const rows = [{ role: "user", content: text, timestamp: Date.now() }];
+            logs.set(session, rows);
+            await care.review(rows, async () => ({ threads: [{ topic, index: 0, stage: "progress" }] }),
+                () => false, () => true, session);
+        }
+        await add("session_a", "毕业设计", "我在做毕业设计", 0);
+        await add("session_b", "毕设", "我正在做毕设", day);
+        const request = { topic: "毕设", at: start + day, merge: "毕业设计", mergeAt: start };
+        clock.mockReturnValue(start + day + 1);
+        const merged = care.editThread(request).threads[0];
+        expect(merged.aliases).toEqual(["毕设"]);
+        expect(() => care.editThread(request)).toThrow();
+        clock.mockReturnValue(start + 3 * day);
+        const resumed = new Care(root);
+        expect(resumed.relationshipHint("上次聊到哪了")).toContain("毕业设计");
+        const judge = async () => ({ topic: "毕业设计", index: 0, mode: "support" });
+        const infer = () => resumed.decide([]).infer(judge, () => false, async id => logs.get(id) || []);
+        expect(await infer()).toContain("毕业设计");
+        logs.delete("session_a");
+        expect(await infer()).toBe("");
+        resumed.editThread({ topic: merged.topic, at: merged.at, stage: "done" });
+        await add("session_c", "毕设", "我的毕设之前很难", 4 * day);
+        expect(care.read().threads[0].stage).toBe("done");
+        await add("session_d", "毕设", "我说错了，毕设还没完成", 5 * day);
+        expect(care.read().threads[0].stage).toBe("progress");
+        expect(care.relationshipHint("毕设怎么样")).toContain("毕业设计");
+        clock.mockReturnValue(start + 20 * day);
+        expect(care.relationshipHint("毕设怎么样")).toContain("仅作历史");
+        clock.mockReturnValue(start + 66 * day);
+        expect(care.read().threads).toEqual([]);
+    } finally {
+        clock.mockRestore();
+        rmSync(root, { recursive: true, force: true });
+    }
+});

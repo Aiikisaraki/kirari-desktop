@@ -61,8 +61,8 @@ export function createAiContext(settings: AiModelSettings): AiContext {
     const key = String(settings.key || "").trim();
     let endpoint = String(settings.endpoint || "").trim();
 
-    if (!key) throw new Error("小灵的大脑还没连接上，去设置里填上钥匙就能聊天啦");
-    if (!model) throw new Error("还没选择小灵要用的大脑");
+    if (!key) throw new Error("请在「设置 → 模型」里填写 API 密钥。");
+    if (!model) throw new Error("请先选择聊天模型。");
     if (!endpoint) throw new Error("还没填写大脑的连接地址");
 
     // 兼容用户把完整 /chat/completions 地址粘进「接口地址」字段的情况：

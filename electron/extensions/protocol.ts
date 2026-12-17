@@ -11,7 +11,8 @@ export type ExtensionPermission =
     | "filesystem:models"
     | "filesystem:data"
     | "microphone"
-    | "camera";
+    | "camera"
+    | "channel:message";
 
 /** 引擎启动方式。第一版只有 stdio 上的 JSON-RPC。 */
 export interface ExtensionEngineSpec {
@@ -118,6 +119,8 @@ export const EXTENSION_METHODS = {
     capabilityList: "capability.list",
     /** sidecar → host：事件通知 { type, payload } */
     event: "host.event",
+    channelReady: "channel.ready",
+    channelReply: "channel.reply",
     /** host → sidecar：某项设置已更新 { settingsId, values }（无需应答） */
     settingsChanged: "settings.changed",
 } as const;
@@ -139,6 +142,7 @@ export const ALLOWED_PERMISSIONS: ExtensionPermission[] = [
     "filesystem:data",
     "microphone",
     "camera",
+    "channel:message",
 ];
 const ALLOWED_CONTRIBUTIONS = ["service", "capability", "settings", "channel", "resource"];
 
@@ -412,4 +416,177 @@ export function inspectResources(manifest: ExtensionManifest, duplicate: boolean
         key: manifest.id + "/resource/" + item.id, title: item.title, kind: item.kind,
         requires: item.requires, reason: check(item.id),
     }));
+}
+
+export interface ChannelContact { adapterId: string; senderId: string; text: string }
+
+export function hasChannel(manifest: ExtensionManifest): boolean {
+    return !!manifest.permissions?.includes("channel:message") && manifest.contributions.some(c => c.type === "channel");
+}
+
+export class ChannelBridge {
+    private readonly seen = new Set<string>();
+    private readonly busy = new Set<string>();
+    private readonly manifest: ExtensionManifest;
+    constructor(manifest: ExtensionManifest) { this.manifest = manifest; }
+
+    async receive(payload: unknown, respond: (contact: ChannelContact) => Promise<string | undefined>,
+        reply: (message: Record<string, string>) => Promise<unknown>): Promise<boolean> {
+        if (!this.manifest.permissions?.includes("channel:message") || !payload || typeof payload !== "object") return false;
+        const { channelId, senderId, messageId, text } = payload as Record<string, string>;
+        if (Object.keys(payload).length !== 4 || !this.manifest.contributions.some(c => c.type === "channel" && c.id === channelId)
+            || ![messageId, senderId].every(id => typeof id === "string" && /^[a-zA-Z0-9._-]{1,128}$/.test(id))
+            || typeof text !== "string" || !text.trim() || text.length > 4096) return false;
+        const adapterId = "ext:" + this.manifest.id + ":" + channelId;
+        const contact = adapterId + ":" + senderId;
+        const key = contact + ":" + messageId;
+        if (this.seen.has(key) || this.busy.has(contact) || this.busy.size >= 4) return false;
+        this.busy.add(contact);
+        this.seen.add(key);
+        if (this.seen.size > 1024) this.seen.delete(this.seen.values().next().value!);
+        try {
+            const speech = await respond({ adapterId, senderId: contact, text });
+            if (!speech?.trim() || speech.length > 8192) return false;
+            const ack = await reply({ channelId, senderId, messageId, text: speech });
+            return (ack as { messageId?: unknown } | null)?.messageId === messageId;
+        } finally {
+            this.busy.delete(contact);
+        }
+    }
+}
+
+// 仅协商过的服务允许只读检查。探测绑定本次握手，不调用会唤醒进程的服务代理。
+const healthLabels = new Map([
+    ["local", "本地模型文件已发现，推理未验证"],
+    ["online", "在线配置已填写，连接与鉴权未验证"],
+    ["external", "服务接口响应正常，外部连接与登录未验证"],
+    ["disabled", "功能已关闭"],
+    ["missing", "缺少本地模型或音色库"],
+    ["incomplete", "在线配置不完整或地址无效"],
+    ["dependency", "缺少本地运行依赖"],
+]);
+
+export function serviceProbe(hello: unknown, request: (method: string, params: unknown, timeout: number) => Promise<unknown>) {
+    const ids = (hello as { serviceChecks?: unknown } | null)?.serviceChecks;
+    const inFlight = new Map<string, Promise<string>>();
+    return (serviceId: string): Promise<string> => {
+        if (!Array.isArray(ids) || !ids.includes(serviceId)) return Promise.resolve("扩展未声明自检支持");
+        const pending = inFlight.get(serviceId);
+        if (pending) return pending;
+        const check = Promise.resolve().then(() => request(EXTENSION_METHODS.serviceCall,
+            { serviceId, method: "health", params: { args: [] } }, 2000))
+            .then(raw => {
+                const result = raw as { serviceId?: unknown; status?: unknown } | null;
+                if (result?.serviceId !== serviceId || typeof result.status !== "string") return "自检响应无效";
+                return healthLabels.get(result.status) ?? "自检响应无效";
+            }).catch(() => "自检失败或超时").finally(() => inFlight.delete(serviceId));
+        inFlight.set(serviceId, check);
+        return check;
+    };
+}
+
+export async function checkBindings<T extends {key: string; provider: string | null; state: string; reasons: string[]}>(
+    services: T[], resolve: (packId: string) => ((id: string) => Promise<string>) | undefined) {
+    return Promise.all(services.map(async service => {
+        let health = "未检查";
+        if (service.provider && service.state === "running" && !service.reasons.length) {
+            const probe = resolve(service.provider);
+            if (probe) {
+                health = await probe(service.key.slice("service/".length));
+                if (resolve(service.provider) !== probe) health = "进程已变更，请刷新";
+            }
+        }
+        return { ...service, health };
+    }));
+}
+
+// 只恢复已注册的实例，不重放业务请求。稳定运行一分钟才清空短期崩溃次数。
+export class ExtensionRecovery {
+    private retry?: () => Promise<void>;
+    private timer?: ReturnType<typeof setTimeout>;
+    private attempts = 0;
+    private stableSince?: number;
+    private phase: "ready" | "waiting" | "retrying" | "exhausted" = "ready";
+    private readonly delays = [1000, 3000, 10000];
+
+    enable(retry: () => Promise<void>) {
+        this.retry = retry;
+        this.started();
+    }
+
+    get status() {
+        if (this.phase === "exhausted") return "自动恢复已暂停，请检查配置并手动重启";
+        if (this.phase === "ready") return "";
+        return (this.phase === "waiting" ? "等待自动恢复" : "正在自动恢复") +
+            "（" + this.attempts + "/" + this.delays.length + "）";
+    }
+
+    started() {
+        this.stableSince = Date.now();
+        this.phase = "ready";
+    }
+
+    sleep() { this.stableSince = undefined; }
+
+    failed() {
+        const retry = this.retry;
+        if (!retry || this.phase !== "ready") return;
+        if (this.stableSince !== undefined && Date.now() - this.stableSince >= 60000) this.attempts = 0;
+        this.stableSince = undefined;
+        const delay = this.delays[this.attempts];
+        if (delay === undefined) {
+            this.phase = "exhausted";
+            return;
+        }
+        this.attempts++;
+        this.phase = "waiting";
+        this.timer = setTimeout(async () => {
+            if (this.retry !== retry) return;
+            this.phase = "retrying";
+            try {
+                await retry();
+                if (this.retry === retry && this.phase === "retrying") this.started();
+            } catch {
+                if (this.retry !== retry) return;
+                this.phase = "ready";
+                this.failed();
+            }
+        }, delay);
+        this.timer.unref?.();
+    }
+
+    cancel() {
+        clearTimeout(this.timer);
+        this.retry = undefined;
+        this.phase = "ready";
+    }
+}
+
+// 已注册的工具会保留原调用代理。重启后若接口变化，必须由宿主完整重载。
+export function capabilitySignature(tools: ExtensionTool[]) {
+    return JSON.stringify([...tools].sort((a, b) => a.name.localeCompare(b.name)));
+}
+
+// 仅检查主动声明 heartbeat 的进程。心跳不刷新业务闲置计时。
+export function monitorExtension(hello: unknown, busy: () => boolean, ping: () => Promise<unknown>, hung: () => void) {
+    if ((hello as { heartbeat?: unknown } | null)?.heartbeat !== true) return () => {};
+    let cancelled = false;
+    let misses = 0;
+    let timer: ReturnType<typeof setTimeout>;
+    function schedule() {
+        timer = setTimeout(async () => {
+            if (!busy()) {
+                try {
+                    const result = await ping() as { ok?: unknown } | null;
+                    misses = result?.ok === true ? 0 : misses + 1;
+                } catch { misses++; }
+            } else misses = 0;
+            if (cancelled) return;
+            if (misses >= 2 && !busy()) hung();
+            else schedule();
+        }, 15000);
+        timer.unref?.();
+    }
+    schedule();
+    return () => { cancelled = true; clearTimeout(timer); };
 }

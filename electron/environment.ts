@@ -214,7 +214,8 @@ export class EnvironmentEvents {
         return state.ownerQuiet ? "quiet" : state.textSoft ? "gentle" : "";
     }
 
-    hint(turns: readonly { role: string; content: unknown }[], now = Date.now(), context?: EnvironmentHintContext) {
+    hint(turns: readonly { role: string; content: unknown }[], now = Date.now(), context?: EnvironmentHintContext,
+        rules?: (signal: string | undefined, now: number) => { prompt: string; consume: () => boolean } | undefined) {
         // 统一隐私/勿扰闸门：缺身份、群聊、联系人、设备静默、专注或安静时段一律不提示。
         const verdict = decideOutreach({
             event: { source: "environment", kind: "environment", privacy: "owner-private" },
@@ -239,17 +240,20 @@ export class EnvironmentEvents {
             const topic = topics.get(service)!;
             if (now - event.at < 60000 || !topic.match.test(user)) continue;
             const revision = this.revision;
+            const extra = rules?.(event.event.kind, now);
             return {
                 prompt: "\n内部参考：" + (event.failed ? topic.down : topic.up) +
                     (service.startsWith("social.") ? "，具体情况需查询 social(events)，不可猜测当事人或自动批准" : "") +
-                    "。仅在主人仍需要这项功能且告知有帮助时自然提及。若主人表达疲惫、难过或不希望被打扰，优先尊重当下意愿，不必谈设备。不要猜测情绪或泄露技术细节，可以输出 SKIP。",
+                    "。仅在主人仍需要这项功能且告知有帮助时自然提及。若主人表达疲惫、难过或不希望被打扰，优先尊重当下意愿，不必谈设备。不要猜测情绪或泄露技术细节，可以输出 SKIP。" + (extra?.prompt ?? ""),
                 consume: () => {
                     if ((service === "leaf" && this.connecting) || revision !== this.revision || this.pending.get(service) !== event || Date.now() - event.at >= 3600000) return false;
+                    if (extra && !extra.consume()) return false;
                     this.pending.delete(service);
                     return true;
                 },
             };
         }
+        return rules?.(undefined, now);
     }
 }
 

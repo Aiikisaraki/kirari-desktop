@@ -3,6 +3,7 @@
 // 该文件是「用户级可编辑配置文件」：用户可手动用文本编辑器修改，
 // 程序通过 fs.watch 监听变更并同步到后端、广播给已打开的设置窗口。
 import fs from "fs";
+import path from "node:path";
 // AgentProfile：默认常量只在首次补写时用一次；运行期读取一律走 parseAgentProfile 严格校验，
 // 缺字段 / 坏值显式报错，不静默回退默认值（与核心版同构，两端同一份内核）。
 import {
@@ -89,6 +90,11 @@ function clearLegacyPersonaField(): void {
     const cfg = readModelConfigFile();
     if (cfg.basePersona === undefined) return;
     writeConfig({ ...cfg, basePersona: "" });
+}
+
+// Only for consumers. Keep raw config writes separate so persona.md is never copied back into JSON.
+export function effectiveModelConfig(): ModelConfigFile {
+    return { ...readModelConfigFile(), basePersona: getBasePersona() };
 }
 
 export function writeModelConfigFile(patch: Partial<ModelConfigFile>): ModelConfigFile {
@@ -254,7 +260,7 @@ let lastNotifiedJson = "";
 
 /** 程序写盘后主动通知（与核心版 writeRaw→notify 同一模式）：不依赖 fs.watch，时序确定。 */
 function notifyChange(): void {
-    const cfg = readModelConfigFile();
+    const cfg = effectiveModelConfig();
     lastNotifiedJson = JSON.stringify(cfg);
     for (const cb of changeCallbacks) {
         try {
@@ -523,11 +529,14 @@ export function onModelConfigChanged(cb: ChangeCallback): void {
 export function startModelConfigWatch(): void {
     if (watchHandle) return;
     try {
-        watchHandle = fs.watch(configFile(), () => {
+        const file = configFile();
+        // Watch the directory so first-run creation and atomic editor replacements both work.
+        watchHandle = fs.watch(path.dirname(file), (_event, name) => {
+            if (name && name !== path.basename(file) && name !== "persona.md") return;
             // 某些平台会连续触发多次，做一次去抖
             if (debounceTimer) clearTimeout(debounceTimer);
             debounceTimer = setTimeout(() => {
-                const cfg = readModelConfigFile();
+                const cfg = effectiveModelConfig();
                 // 程序自己的写盘已经主动通知过了（见 writeConfig/writeModelConfigFile），
                 // 这里只处理「外部编辑器改动」：快照一致说明没有外部变化，跳过。
                 if (JSON.stringify(cfg) === lastNotifiedJson) return;

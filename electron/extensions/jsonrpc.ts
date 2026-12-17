@@ -59,6 +59,8 @@ export class JsonRpcClient {
         child.on("error", (err) => this.failAll("扩展进程启动失败：" + err.message));
     }
 
+    get busy() { return this.pending.size > 0; }
+
     get isClosed(): boolean {
         return this.closed;
     }

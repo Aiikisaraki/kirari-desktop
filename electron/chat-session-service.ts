@@ -131,7 +131,7 @@ const MAX_IMAGE_LONG_EDGE = 1280; // 最长边像素上限（多数视觉模型�
 const IMAGE_JPEG_QUALITY = 0.8; // 转 JPEG 质量，单图通常压到 < 300KB
 
 // 未配置大脑时的提示。按项目规范：不裸露"API Key / Token / 模型 / 提示词"等术语。
-const NOT_CONFIGURED_HINT = "小灵的大脑还没连接上，去设置里填上就能聊天啦";
+const NOT_CONFIGURED_HINT = "请先在「设置 → 模型」里配置聊天模型。";
 
 // 对 base64 data URL 图片做等比缩放 + JPEG 压缩；远程 http(s) URL 由模型自行拉取，原样透传。
 // 任何异常（解码失败、resize 为空）一律回退原图，绝不阻断发送。
@@ -674,7 +674,7 @@ export class ChatSessionService {
         if (/timeout|超时/i.test(msg)) {
             return "大脑想太久了没答上来，再问一次试试";
         }
-        return "小灵没答上来，稍后再试一次吧";
+        return "这次没能回复，请稍后重试。";
     }
 
     private ensureBubbleState() {
@@ -719,7 +719,7 @@ export class ChatSessionService {
             return;
         }
         this.state.waitingForReply = false;
-        this.state.lastError = "小灵想太久了，先停一下，你可以再问一次";
+        this.state.lastError = "等待回复超时，请重试。";
         this.emit();
     }
 
