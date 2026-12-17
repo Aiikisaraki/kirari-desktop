@@ -4,7 +4,7 @@ const path = require("node:path");
 const ts = require("typescript");
 const core = path.resolve(process.argv[2] || path.join(__dirname, "../../kirari-core"));
 const normalize = text => text.replace(/\r\n/g, "\n");
-const shared = ["ownerState", "care", "environment", "relationship"];
+const shared = ["ownerState", "care", "environment", "relationship", "historyGap"];
 for (const name of ["protocols", "delivery", "wakeup", "lifecycle", "replyPlan", "media", "incomingMedia", ...shared]) {
   const source = path.join(__dirname, shared.includes(name) ? "../electron" : "../electron/adapter", name + ".ts");
   const target = path.join(core, shared.includes(name) ? "src" : "src/bot", name + ".js");

@@ -54,6 +54,7 @@ import type { AiContext } from "../aiContext";
 import type { RetrievedPassage } from "../knowledge/types";
 // 事件流：把「模型看到的东西」收归 append-only 事件流。
 // 共享包只放纯逻辑，db 连接由 events/recorder + events/store 注入（不碰 native 模块）。
+import { describeHistoryGap } from "../../historyGap";
 import {
     createInjector,
     buildSystemContent,
@@ -710,6 +711,10 @@ export async function getReply(options: GetReplyOptions): Promise<ReplyResult> {
             turnId,
             enqueue: (event) => recorder.enqueue(event),
         });
+        // 对话间隔：上一段对话距今超过一天时提示模型旧话题可能已经结束，不要把旧事当成眼前的事。
+        const historyGap = describeHistoryGap(
+            recentMessages.filter((m) => !(m.role === "user" && String(m.content || "") === text)), Date.now());
+        if (historyGap) systemPrompt += "\n\n" + historyGap;
         injector.inject("system.base", systemPrompt, { preflightInjected: preflight.injected || [] });
         injector.inject("daily_brief", dailyBlock, { failed: dailyBlock === "" });
         injector.inject("knowledge", kbBlock, { failed: kbBlock === "" });

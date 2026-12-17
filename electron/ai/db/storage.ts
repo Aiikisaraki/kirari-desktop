@@ -400,6 +400,8 @@ const SCHEMA = `
 export type StoredMessage = {
     role: MessageRole;
     content: string | ContentPart[];
+    /** 入库时间（数据库原样字串，UTC）；旧记录可能没有。用于判断对话间隔。 */
+    timestamp?: string;
 };
 
 /**
@@ -543,9 +545,9 @@ export async function getSessionMessages(sessionId: string, limit = 200): Promis
 
 export async function getRecentMessages(sessionId: string, limit = 5): Promise<StoredMessage[]> {
     const rows = getDb()
-        .prepare("SELECT role, content FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?")
-        .all(sessionId, limit * 2) as { role: string; content: string }[];
-    return rows.reverse().map((m) => ({ role: toRole(m.role), content: parseContent(m.content) }));
+        .prepare("SELECT role, content, timestamp FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?")
+        .all(sessionId, limit * 2) as { role: string; content: string; timestamp?: string }[];
+    return rows.reverse().map((m) => ({ role: toRole(m.role), content: parseContent(m.content), timestamp: m.timestamp }));
 }
 
 /** 清空指定会话（用户点了"清空聊天记录"） */

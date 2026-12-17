@@ -802,6 +802,16 @@ function pushToPlatformSession(sessionId: string, text: string): boolean | Promi
  * 到点必须回到她的 QQ 私聊（用户 2026-11-20 拍板）。按 people.role=owner 的
  * 规范键找配置了这位主人的适配器直发私聊，客人任务绝不走这里。
  */
+/** 主人私聊的主动消息（唤醒、关心、提醒）送达后写入本机会话历史：否则主人引用回复时，
+ *  下一轮看不到自己在回答什么。失败只警告，不影响已经送达的消息。 */
+async function rememberOutgoing(text: string, sessionId?: string): Promise<void> {
+  try {
+    await saveChatMessage(sessionId || localSessionId, "assistant", text);
+  } catch (e) {
+    console.warn("[adapter] 主动消息写入会话历史失败", e instanceof Error ? e.message : e);
+  }
+}
+
 function pushToOwnerPrivate(ownerKey: string, text: string): boolean | Promise<boolean> {
   const key = String(ownerKey || "").trim();
   const body = String(text || "").trim();
@@ -815,7 +825,7 @@ function pushToOwnerPrivate(ownerKey: string, text: string): boolean | Promise<b
       conversationKey: `private:${key}`, text: "", images: [],
     };
     return adapter.sendMessage(target, { text: body, images: [], proactive: true })
-      .then(() => true)
+      .then(async () => { await rememberOutgoing(body); return true; })
       .catch(error => {
         console.warn("[adapter] 主人任务回发失败", st.id, error?.message);
         return false;
@@ -3436,7 +3446,7 @@ app.whenReady().then(async () => {
           if (!(bot instanceof QQOfficialAdapter)) continue;
           const send = bot.prepareWakeup(owner, speech, () => revision === environment.revision &&
             (chat?.getSessionId() || "") === sessionId && owner === getOwnerKey() && getAdapter(st.id) === bot);
-          if (send) return send();
+          if (send) return send().then(async (ok) => { await rememberOutgoing(speech, sessionId); return ok; });
         }
         return ensureChatSessionService().injectProactiveMessage(speech, "wave");
       };

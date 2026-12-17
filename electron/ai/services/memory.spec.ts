@@ -292,3 +292,19 @@ it("导入记忆素材按类别注入：背景与虚构经历公开，真实共�
         expect(block).not.toContain("真实共同记忆");
     }
 });
+
+describe("memory（无关记忆的注入上限）", () => {
+    it("与本轮话语无关的记忆最多带 3 条，相关的照常想起", async () => {
+        const owner = "6000000001";
+        const ctx = { sessionId: `bot-onebot-private:${owner}`, uid: 1, isOwner: true, counterpartId: owner };
+        for (const t of ["喜欢蓝色", "养了一只柯基", "在常州工作", "周六去爬山", "最近在学钢琴", "爱吃香菜"]) {
+            await memory.remember({ content: `主人${t}`, scope: "self", visibility: "private" }, ctx);
+        }
+        await memory.remember({ content: "主人喜欢玩黑神话悟空，想打虎先锋", scope: "self", visibility: "private" }, ctx);
+        const { block, items } = await memory.buildMemoryBlock(ctx, "今晚打黑神话悟空吗");
+        const rows = (items || []).map((i) => JSON.stringify(i));
+        expect(rows.filter((i) => /黑神话/.test(i))).toHaveLength(1);
+        expect(rows.filter((i) => !/黑神话/.test(i)).length).toBeLessThanOrEqual(3);
+        expect(block).toContain("不代表对方此刻正在做");
+    });
+});

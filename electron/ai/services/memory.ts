@@ -264,6 +264,14 @@ export function tokenize(text?: string): Set<string> {
  * 相关度打分。纯词面匹配对中文短问句太弱，所以给「同池」记忆一个基础分：
  * 联想本就该先想起关于这个人的事。
  */
+/** 本轮话语与记忆内容的词面重叠数（0 = 这句话完全没提到）。 */
+function overlapCount(mem: MemoryRow, queryTokens: Set<string>): number {
+    const mt = tokenize(mem.content);
+    let overlap = 0;
+    for (const t of queryTokens) if (mt.has(t)) overlap += 1;
+    return overlap;
+}
+
 function scoreMemory(mem: MemoryRow, queryTokens: Set<string>, ctxSubjects: string[]): number {
     const mt = tokenize(mem.content);
     let overlap = 0;
@@ -803,16 +811,21 @@ export async function buildMemoryBlock(
     if (!usable.length) return { block: materials.block, items: [] };
 
     const qTokens = tokenize(query);
-    const scored = usable
+    let scored = usable
         .map((m) => {
             let s = scoreMemory(m, qTokens, subjects);
             // 通过关系网扩散来的记忆降权：不如本人池直接可靠
             if (m._viaLink) s -= 6;
-            return { m, s };
+            return { m, s, overlap: overlapCount(m, qTokens) };
         })
         .filter((x) => x.s > 0)
-        .sort((a, b) => b.s - a.s)
-        .slice(0, Math.max(1, Number(opts.limit) || 12));
+        .sort((a, b) => b.s - a.s);
+    // 与本轮话语没有任何词面重叠的记忆最多带 3 条：同池基础分会让整池记忆都过线，
+    // 全部注入等于把无关的旧事一起塞给模型，容易让它把别的事当成对方此刻在做的事。
+    const limit = Math.max(1, Number(opts.limit) || 12);
+    const relevant = scored.filter((x) => x.overlap > 0).slice(0, limit);
+    const background = scored.filter((x) => x.overlap === 0).slice(0, Math.max(0, Math.min(3, limit - relevant.length)));
+    scored = [...relevant, ...background];
 
     if (!scored.length) return { block: materials.block, items: [] };
 
@@ -910,6 +923,7 @@ export async function buildMemoryBlock(
         );
     }
     lines.push("用法：这些是背景，不是台词。相关时自然带出，不相关就别硬提；也不要罗列成清单念给对方听。");
+    lines.push("记忆里的事不代表对方此刻正在做这件事。对方现在在说什么，以最近的对话为准；不要凭记忆替对方安排眼前的事，也不要把对方的回答理解成在回应某段旧话题。");
     lines.push(
         "判断口径：**先想这句话说出去会不会伤到人，再想说不说**。拿不准就少说、或者只说感受不说事实。你不必把所有知道的都讲出来——真人也不会。",
     );
